@@ -1,0 +1,1246 @@
+import csv
+import html
+import json
+import os
+import re
+import smtplib
+from datetime import datetime, timezone
+from email.message import EmailMessage
+from urllib.parse import quote_plus, urljoin
+
+import openpyxl
+from openpyxl.styles import Alignment, Font, PatternFill, Border, Side
+from openpyxl.utils import get_column_letter
+import requests
+from bs4 import BeautifulSoup
+from google import genai
+from google.genai import types
+from playwright.sync_api import sync_playwright
+from pydantic import BaseModel, Field
+
+# --- CONFIGURATION ---
+KEYWORDS = ["claims", "operations", "director", "vice president", "avp", "manager"]
+MAX_RESULTS_PER_QUERY = 100  # Paginate up to 100 results per keyword per site
+
+STATE_FILE = "seen_jobs.json"
+DATA_JSON_FILE = "jobs_data.json"
+REPORT_CSV_FILE = "texas_jobs_report.csv"
+REPORT_XLSX_FILE = "texas_jobs_report.xlsx"
+HTML_REPORT_FILE = "index.html"  # Serves automatically as the GitHub Pages homepage
+
+GEMINI_MODEL = "gemini-4-hydrogen"  # Or "gemini-3.5-flash-lite" for lower-cost high volume
+MIN_ALERT_SCORE = 4                 # Only alert on NEW jobs scoring 4 or 5
+
+# Fast pre-filter: skip obvious technology roles before calling Gemini
+EXCLUDED_TITLE_KEYWORDS = [
+    "software", "developer", "engineer", "devops", "cloud", "cyber",
+    "infosec", "security", "architect", "data scientist", "machine learning",
+    "database", "dba", "network", "infrastructure", "help desk",
+    "desktop support", "systems admin", "scrum", "sre", "full stack",
+    "frontend", "backend", "information technology", "it ", " it", "qa ",
+]
+
+LEADERSHIP_KEYWORDS = [
+    "chief ", "svp", "evp", "vp", "avp", "vice president", "assistant vice president",
+    "senior director", "executive director", "managing director", "director",
+    "head of", "general manager", "senior manager", "sr. manager", "sr manager",
+    "leadership", "executive", "officer", "practice lead", "operations lead",
+    "deputy director",
+]
+
+REMOTE_MARKERS = [
+    "remote", "work from home", "work-from-home", "wfh", "virtual",
+    "telecommute", "home-based", "home based", "nationwide", "anywhere in the us",
+    "us-remote", "us remote", "remote-us", "remote - us", "remote (us)",
+]
+
+TEXAS_MARKERS = [
+    "texas", "dallas", "richardson", "plano", "irving", "frisco", "fort worth",
+    "houston", "austin", "san antonio", "arlington", "el paso", "garland",
+    "mckinney", "allen", "carrollton", "lewisville", "las colinas", "westlake",
+    "southlake", "coppell", "denton", "sugar land", "the woodlands", "katy",
+    "round rock", "addison", "grapevine", "flower mound", "mesquite", "grand prairie",
+    "dfw", "metroplex",
+]
+
+US_STATE_CODES = {
+    "al", "ak", "az", "ar", "ca", "co", "ct", "de", "fl", "ga",
+    "hi", "id", "il", "in", "ia", "ks", "ky", "la", "me", "md",
+    "ma", "mi", "mn", "ms", "mo", "mt", "ne", "nv", "nh", "nj",
+    "nm", "ny", "nc", "nd", "oh", "ok", "or", "pa", "ri", "sc",
+    "sd", "tn", "tx", "ut", "vt", "va", "wa", "wv", "wi", "wy", "dc",
+}
+
+US_MARKERS = [
+    "united states", "u.s.", "usa", "us remote", "remote - us", "remote (us)",
+    "remote-us", "us-remote", "nationwide",
+] + TEXAS_MARKERS
+
+FOREIGN_MARKERS = [
+    "canada", "united kingdom", "uk", "england", "scotland", "wales", "ireland",
+    "india", "china", "hong kong", "singapore", "japan", "australia", "new zealand",
+    "germany", "france", "spain", "italy", "switzerland", "netherlands", "belgium",
+    "poland", "mexico", "brazil", "colombia", "argentina", "chile", "peru",
+    "bermuda", "philippines", "malaysia", "thailand", "vietnam", "indonesia",
+    "south korea", "taiwan", "uae", "united arab emirates", "dubai", "south africa",
+    "israel", "sweden", "norway", "denmark", "finland", "austria", "portugal",
+    "czech", "romania", "hungary", "greece", "turkey", "luxembourg", "slovakia",
+    "costa rica", "panama", "puerto rico", "emea", "apac", "latam",
+    "ontario", "quebec", "british columbia", "alberta", "manitoba", "nova scotia",
+    "toronto", "montreal", "vancouver", "calgary", "waterloo", "ottawa", "mississauga",
+    "london", "manchester", "birmingham", "edinburgh", "glasgow", "dublin", "belfast",
+    "zurich", "geneva", "paris", "madrid", "barcelona", "milan", "frankfurt", "munich",
+    "amsterdam", "brussels", "warsaw", "krakow", "wroclaw", "prague", "lisbon",
+    "mumbai", "bengaluru", "bangalore", "hyderabad", "pune", "gurgaon", "gurugram",
+    "noida", "chennai", "kolkata", "new delhi", "manila", "cebu", "kuala lumpur",
+    "sydney", "melbourne", "brisbane", "auckland", "tokyo", "seoul", "shanghai",
+    "beijing", "mexico city", "sao paulo", "bogota", "buenos aires", "santiago",
+    "hamilton, bermuda",
+]
+
+TARGET_CRITERIA = """
+- Location Priority: Must be located in TEXAS (especially Dallas/Fort Worth, Richardson, Plano, Irving, Austin, Houston, San Antonio) OR US REMOTE. Score non-Texas on-site roles or foreign-only roles as 1.
+- Leadership Priority: Score LEADERSHIP positions HIGH (4-5) — especially VP, SVP, AVP, Head of, Senior Director, Director, Deputy Director, Managing Director, Executive, and Senior Manager roles.
+- Compensation: Best-scoring roles (4-5) have a posted salary range ABOVE $170,000, OR if salary is NOT listed, have a leadership/seniority level that typically pays above $170,000.
+- Missing salary rule: NEVER exclude or penalize a job simply because salary is not listed. Score unlisted-salary roles based on leadership level and role fit.
+- Target focus: Claims Operations, Operations Leadership, Strategy, Execution, Financial Services / Insurance Operations, or Municipal Operations Leadership.
+- STRICT EXCLUSION: Score ALL technology, IT, software engineering, data engineering, cybersecurity, or technical systems roles as 1.
+"""
+
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+    "Accept": "application/json, text/html",
+}
+
+# Tuple format: (Display Name, Base URL, Tenant, Site, Default Location Fallback)
+WORKDAY_SITES = [
+    ("Arch", "https://archgroup.wd1.myworkdayjobs.com", "archgroup", "Careers", ""),
+    ("The Hartford", "https://thehartford.wd5.myworkdayjobs.com", "thehartford", "Careers_External", ""),
+    ("Cigna", "https://cigna.wd5.myworkdayjobs.com", "cigna", "cignacareers", ""),
+    ("Sun Life", "https://sunlife.wd3.myworkdayjobs.com", "sunlife", "Experienced", ""),
+    ("City of Dallas", "https://dallascityhall.wd5.myworkdayjobs.com", "dallascityhall", "CODCareers", "Dallas, TX"),
+]
+
+# Tuple format: (Display Name, Base URL, Site Number)
+ORACLE_HCM_SITES = [
+    ("Chubb", "https://fa-ewgu-saasfaprod1.fa.ocs.oraclecloud.com", "CX_2001"),
+    ("Chase", "https://jpmc.fa.oraclecloud.com", "CX_1001"),
+]
+
+ICIMS_SITES = [
+    ("Crum & Forster", "https://careers-cfins.icims.com"),
+    ("Berkley", "https://careers-berkley.icims.com"),
+]
+
+HANOVER_DAYFORCE_URL = "https://jobs.dayforcehcm.com/en-US/hanover/CANDIDATEPORTAL"
+
+
+# --- HELPERS ---
+def is_excluded_tech_role(title):
+    t = f" {title.lower()} "
+    return any(kw in t for kw in EXCLUDED_TITLE_KEYWORDS)
+
+
+def is_leadership_role(title):
+    t = f" {title.lower()} "
+    return any(re.search(rf"\b{re.escape(kw.strip())}\b", t) for kw in LEADERSHIP_KEYWORDS)
+
+
+def is_foreign_only_location(location):
+    if not location:
+        return False
+    loc = location.strip().lower()
+    if loc in {"n/a", "see posting", "remote", "virtual", "work from home", "wfh", "multiple locations", ""}:
+        return False
+    if any(re.search(rf"\b{re.escape(m)}\b", loc) for m in US_MARKERS):
+        return False
+    state_tokens = re.findall(r"(?:,\s*|\(|\b)([a-z]{2})(?:\b|\))", loc)
+    for st in state_tokens:
+        if st in US_STATE_CODES:
+            if st == "ca" and "canada" in loc:
+                continue
+            return False
+    if re.search(r"\bus\b", loc):
+        return False
+    if any(re.search(rf"\b{re.escape(m)}\b", loc) for m in FOREIGN_MARKERS):
+        return True
+    return False
+
+
+def is_texas_location(text):
+    t = (text or "").lower()
+    if any(re.search(rf"\b{re.escape(m)}\b", t) for m in TEXAS_MARKERS):
+        return True
+    # Match state abbreviation TX (e.g., ", TX", "(TX)", "TX - Dallas", "US-TX")
+    if re.search(r"(?:,\s*|\(|\b|-)\btx\b(?:\b|\)|-)", t):
+        return True
+    return False
+
+
+def is_remote_location(text):
+    t = (text or "").lower()
+    return any(marker in t for marker in REMOTE_MARKERS)
+
+
+def is_texas_or_remote(title, location):
+    """Returns True ONLY if the job is in Texas OR US Remote (never foreign-only)."""
+    if is_foreign_only_location(location):
+        return False
+    combined = f"{title} {location}"
+    return is_texas_location(combined) or is_remote_location(combined)
+
+
+# --- FETCHERS ---
+def fetch_workday(company, base_url, tenant, site, default_location=""):
+    url = f"{base_url}/wday/cxs/{tenant}/{site}/jobs"
+    jobs = []
+    search_terms = KEYWORDS if KEYWORDS else [""]
+    page_size = 20
+
+    for term in search_terms:
+        offset = 0
+        while offset < MAX_RESULTS_PER_QUERY:
+            payload = {"appliedFacets": {}, "limit": page_size, "offset": offset, "searchText": term}
+            try:
+                r = requests.post(url, json=payload, headers=HEADERS, timeout=20)
+                r.raise_for_status()
+                data = r.json()
+                postings = data.get("jobPostings", [])
+                if not postings:
+                    break
+                for item in postings:
+                    req_id = (item.get("bulletFields") or [item.get("externalPath", "")])[0]
+                    ext_path = item.get("externalPath", "")
+                    loc_text = item.get("locationsText", "") or default_location or "N/A"
+                    if default_location and default_location.lower() not in loc_text.lower():
+                        loc_text = f"{loc_text} ({default_location})"
+                    remote_type = item.get("remoteType", "")
+                    if remote_type and remote_type.lower() not in loc_text.lower():
+                        loc_text = f"{loc_text} ({remote_type})"
+                    jobs.append({
+                        "unique_key": f"{company}:{req_id}",
+                        "company": company,
+                        "title": item.get("title", "").strip(),
+                        "location": loc_text,
+                        "posted": item.get("postedOn", ""),
+                        "url": f"{base_url}/en-US/{site}{ext_path}",
+                    })
+                total = data.get("total", 0)
+                offset += page_size
+                if len(postings) < page_size or (total and offset >= total):
+                    break
+            except Exception as e:
+                print(f"[WARN] {company} ({term}, offset={offset}): {e}")
+                break
+    return jobs
+
+
+def fetch_oracle_hcm(company, base_url, site_number):
+    """Reusable fetcher for Oracle Cloud HCM (Chubb & Chase/JPMC)."""
+    url = f"{base_url}/hcmRestApi/resources/latest/recruitingCEJobRequisitions"
+    jobs = []
+    # Query with keyword + Texas/Remote qualifiers so large boards like Chase return TX & Remote roles
+    queries = []
+    for kw in (KEYWORDS if KEYWORDS else [""]):
+        queries.append(f"{kw} Texas".strip())
+        queries.append(f"{kw} Remote".strip())
+    page_size = 25
+
+    for term in queries:
+        offset = 0
+        while offset < MAX_RESULTS_PER_QUERY:
+            params = {
+                "onlyData": "true",
+                "expand": "requisitionList.secondaryLocations",
+                "finder": f"findReqs;siteNumber={site_number},limit={page_size},offset={offset},keyword={term}",
+            }
+            try:
+                r = requests.get(url, params=params, headers=HEADERS, timeout=20)
+                r.raise_for_status()
+                items = r.json().get("items", [])
+                reqs = items[0].get("requisitionList", []) if items else []
+                if not reqs:
+                    break
+                for req in reqs:
+                    req_id = str(req.get("Id", ""))
+                    primary_loc = req.get("PrimaryLocation", "N/A")
+                    sec_locs = [
+                        loc.get("Name", "")
+                        for loc in (req.get("secondaryLocations") or [])
+                        if loc.get("Name")
+                    ]
+                    workplace = req.get("WorkplaceType", "") or req.get("WorkLocation", "")
+                    parts = [primary_loc] + sec_locs
+                    if workplace and workplace.lower() not in " ".join(parts).lower():
+                        parts.append(workplace)
+                    full_loc = "; ".join(p for p in parts if p)
+                    jobs.append({
+                        "unique_key": f"{company}:{req_id}",
+                        "company": company,
+                        "title": req.get("Title", "").strip(),
+                        "location": full_loc,
+                        "posted": req.get("PostedDate", ""),
+                        "url": f"{base_url}/hcmUI/CandidateExperience/en/sites/{site_number}/job/{req_id}",
+                    })
+                offset += page_size
+                if len(reqs) < page_size:
+                    break
+            except Exception as e:
+                print(f"[WARN] {company} ({term}, offset={offset}): {e}")
+                break
+    return jobs
+
+
+def fetch_icims(company, base_url):
+    jobs = []
+    search_terms = KEYWORDS if KEYWORDS else [""]
+
+    for term in search_terms:
+        for geo in ("Texas", "Remote"):
+            query_term = f"{term} {geo}".strip()
+            for page_num in range(2):
+                url = f"{base_url}/jobs/search?pr={page_num}&ss=1&searchKeyword={quote_plus(query_term)}&in_iframe=1"
+                try:
+                    r = requests.get(url, headers=HEADERS, timeout=20)
+                    r.raise_for_status()
+                    soup = BeautifulSoup(r.text, "html.parser")
+                    links = soup.select("a.iCIMS_Anchor")
+                    found = 0
+                    for link in links:
+                        href = link.get("href", "")
+                        title = link.get_text(" ", strip=True)
+                        if "/jobs/" not in href or not title:
+                            continue
+                        found += 1
+                        job_id = href.split("/jobs/")[1].split("/")[0]
+                        row_el = link.find_parent("div", class_=re.compile("row|iCIMS_JobsTable")) or link.parent
+                        row_text = row_el.get_text(" ", strip=True) if row_el else ""
+                        if is_texas_location(row_text) and is_remote_location(row_text):
+                            loc = "Texas / Remote"
+                        elif is_texas_location(row_text):
+                            loc = "Texas (See posting)"
+                        elif is_remote_location(row_text):
+                            loc = "Remote (See posting)"
+                        else:
+                            loc = "See posting"
+                        jobs.append({
+                            "unique_key": f"{company}:{job_id}",
+                            "company": company,
+                            "title": title,
+                            "location": loc,
+                            "posted": "",
+                            "url": href.split("?")[0],
+                        })
+                    if found == 0:
+                        break
+                except Exception as e:
+                    print(f"[WARN] {company} ({query_term}, p={page_num}): {e}")
+                    break
+    return jobs
+
+
+def fetch_metlife():
+    base = "https://www.metlifecareers.com"
+    jobs = []
+    search_terms = KEYWORDS if KEYWORDS else [""]
+    skip_labels = {"apply", "apply now", "view details", "save", "share"}
+
+    for term in search_terms:
+        for geo in ("Texas", "Remote"):
+            query_term = f"{term} {geo}".strip()
+            url = (
+                f"{base}/en_US/ml/SearchJobs/{quote_plus(query_term)}"
+                f"?jobRecordsPerPage={MAX_RESULTS_PER_QUERY}&listFilterMode=1"
+            )
+            try:
+                r = requests.get(url, headers=HEADERS, timeout=20)
+                r.raise_for_status()
+                soup = BeautifulSoup(r.text, "html.parser")
+                for link in soup.select("a[href*='/JobDetail/']"):
+                    href = urljoin(base, link.get("href", ""))
+                    title = link.get_text(" ", strip=True)
+                    if not title or title.lower() in skip_labels:
+                        continue
+                    match = re.search(r"/(\d+)(?:\?|$)", href)
+                    job_id = match.group(1) if match else href
+                    card = link.find_parent("article") or link.parent
+                    card_text = card.get_text(" ", strip=True) if card else ""
+                    if is_texas_location(card_text) and is_remote_location(card_text):
+                        loc = "Texas / Remote"
+                    elif is_texas_location(card_text):
+                        loc = "Texas (See posting)"
+                    elif is_remote_location(card_text):
+                        loc = "Remote (See posting)"
+                    else:
+                        loc = "See posting"
+                    jobs.append({
+                        "unique_key": f"MetLife:{job_id}",
+                        "company": "MetLife",
+                        "title": title,
+                        "location": loc,
+                        "posted": "",
+                        "url": href.split("?")[0],
+                    })
+            except Exception as e:
+                print(f"[WARN] MetLife ({query_term}): {e}")
+    return jobs
+
+
+def fetch_massmutual():
+    base = "https://careers.massmutual.com"
+    jobs = []
+    search_terms = KEYWORDS if KEYWORDS else [""]
+
+    for term in search_terms:
+        for geo in ("Texas", "Remote"):
+            query_term = f"{term} {geo}".strip()
+            for page_num in range(1, 3):
+                url = f"{base}/search-jobs/{quote_plus(query_term)}?p={page_num}"
+                try:
+                    r = requests.get(url, headers=HEADERS, timeout=20)
+                    r.raise_for_status()
+                    soup = BeautifulSoup(r.text, "html.parser")
+                    links = soup.select("#search-results-list a[data-job-id], a[href*='/job/']")
+                    found = 0
+                    for link in links:
+                        href = urljoin(base, link.get("href", ""))
+                        title = link.get_text(" ", strip=True)
+                        if not title or "/job/" not in href:
+                            continue
+                        found += 1
+                        job_id = link.get("data-job-id") or href.rstrip("/").split("/")[-1]
+                        loc_el = link.find(class_=re.compile("location", re.I))
+                        card_text = link.parent.get_text(" ", strip=True) if link.parent else ""
+                        if loc_el:
+                            loc = loc_el.get_text(" ", strip=True)
+                        elif is_texas_location(card_text):
+                            loc = "Texas (See posting)"
+                        elif is_remote_location(card_text):
+                            loc = "Remote"
+                        else:
+                            loc = "See posting"
+                        jobs.append({
+                            "unique_key": f"MassMutual:{job_id}",
+                            "company": "MassMutual",
+                            "title": title,
+                            "location": loc,
+                            "posted": "",
+                            "url": href.split("?")[0],
+                        })
+                    if found == 0:
+                        break
+                except Exception as e:
+                    print(f"[WARN] MassMutual ({query_term}, p={page_num}): {e}")
+                    break
+    return jobs
+
+
+def fetch_state_farm(page):
+    """State Farm (jobs.statefarm.com — Jibe API with Playwright fallback)."""
+    jobs = []
+    search_terms = KEYWORDS if KEYWORDS else [""]
+    api_worked = False
+
+    # Try fast Jibe JSON API first
+    for term in search_terms:
+        for loc_filter in ("Texas", "Remote"):
+            for page_num in range(1, 4):
+                url = "https://jobs.statefarm.com/api/jobs"
+                params = {"keywords": term, "location": loc_filter, "page": page_num, "limit": 25}
+                try:
+                    r = requests.get(url, params=params, headers=HEADERS, timeout=20)
+                    if r.status_code != 200:
+                        break
+                    data = r.json()
+                    items = data.get("jobs", [])
+                    api_worked = True
+                    if not items:
+                        break
+                    for item in items:
+                        d = item.get("data", item)
+                        req_id = str(d.get("slug") or d.get("req_id") or d.get("id", ""))
+                        title = (d.get("title") or "").strip()
+                        if not title or not req_id:
+                            continue
+                        loc = d.get("location_name") or d.get("full_location") or d.get("city") or loc_filter
+                        if d.get("state") and str(d["state"]).lower() not in str(loc).lower():
+                            loc = f"{loc}, {d['state']}"
+                        posted = (d.get("posted_date") or d.get("create_date") or "")[:10]
+                        job_url = f"https://jobs.statefarm.com/main/jobs/{req_id}?lang=en-us"
+                        jobs.append({
+                            "unique_key": f"State Farm:{req_id}",
+                            "company": "State Farm",
+                            "title": title,
+                            "location": str(loc),
+                            "posted": posted,
+                            "url": job_url,
+                        })
+                    if len(items) < 25:
+                        break
+                except Exception:
+                    break
+
+    if api_worked and jobs:
+        return jobs
+
+    # Playwright fallback if JSON API is blocked or changed
+    for term in search_terms:
+        url = f"https://jobs.statefarm.com/main/jobs?keywords={quote_plus(term)}&location=Texas"
+        try:
+            page.goto(url, wait_until="networkidle", timeout=30000)
+            page.wait_for_selector("a[href*='/main/jobs/']", timeout=8000)
+            for link in page.locator("a[href*='/main/jobs/']").all():
+                href = link.get_attribute("href") or ""
+                title = link.inner_text().strip()
+                if not title or "/main/jobs/" not in href:
+                    continue
+                full_url = urljoin("https://jobs.statefarm.com", href).split("?")[0]
+                job_id = full_url.rstrip("/").split("/")[-1]
+                card_text = link.locator("xpath=..").inner_text()
+                loc = "Texas / Remote" if is_remote_location(card_text) else "Texas (See posting)"
+                jobs.append({
+                    "unique_key": f"State Farm:{job_id}",
+                    "company": "State Farm",
+                    "title": title,
+                    "location": loc,
+                    "posted": "",
+                    "url": full_url,
+                })
+        except Exception as e:
+            print(f"[WARN] State Farm ({term}): {e}")
+    return jobs
+
+
+def fetch_axa_xl(page):
+    jobs = []
+    search_terms = KEYWORDS if KEYWORDS else [""]
+
+    for term in search_terms:
+        for page_num in range(1, 3):
+            url = (
+                f"https://careers.axa.com/careers-home/jobs"
+                f"?keywords={quote_plus(term)}&brands=AXA%20XL&country=United%20States&page={page_num}"
+            )
+            try:
+                page.goto(url, wait_until="networkidle", timeout=30000)
+                page.wait_for_selector("a[href*='/jobs/']", timeout=8000)
+                links = page.locator("a[href*='/jobs/']").all()
+                if not links:
+                    break
+                for link in links:
+                    href = link.get_attribute("href") or ""
+                    title = link.inner_text().strip()
+                    if not title or "/jobs/" not in href:
+                        continue
+                    full_url = urljoin("https://careers.axa.com", href).split("?")[0]
+                    job_id = full_url.rstrip("/").split("/")[-1]
+                    card_text = link.locator("xpath=..").inner_text()
+                    if is_texas_location(card_text) and is_remote_location(card_text):
+                        loc = "Texas / Remote"
+                    elif is_texas_location(card_text):
+                        loc = "Texas, United States"
+                    elif is_remote_location(card_text):
+                        loc = "United States - Remote"
+                    else:
+                        loc = "United States (Other)"
+                    jobs.append({
+                        "unique_key": f"AXA XL:{job_id}",
+                        "company": "AXA XL",
+                        "title": title,
+                        "location": loc,
+                        "posted": "",
+                        "url": full_url,
+                    })
+            except Exception as e:
+                if page_num == 1:
+                    print(f"[WARN] AXA XL ({term}): {e}")
+                break
+    return jobs
+
+
+def fetch_hanover(page):
+    jobs = []
+    try:
+        page.goto(HANOVER_DAYFORCE_URL, wait_until="networkidle", timeout=30000)
+        page.wait_for_selector("a[href*='/jobs/']", timeout=10000)
+        for link in page.locator("a[href*='/jobs/']").all():
+            href = link.get_attribute("href") or ""
+            title = link.inner_text().strip()
+            if not title:
+                continue
+            if KEYWORDS and not any(k.lower() in title.lower() for k in KEYWORDS):
+                continue
+            full_url = urljoin(HANOVER_DAYFORCE_URL, href).split("?")[0]
+            job_id = full_url.rstrip("/").split("/")[-1]
+            card_text = link.locator("xpath=..").inner_text()
+            if is_texas_location(card_text):
+                loc = "Texas (See posting)"
+            elif is_remote_location(card_text):
+                loc = "Remote (See posting)"
+            else:
+                loc = "Other US Location"
+            jobs.append({
+                "unique_key": f"The Hanover:{job_id}",
+                "company": "The Hanover",
+                "title": title,
+                "location": loc,
+                "posted": "",
+                "url": full_url,
+            })
+    except Exception as e:
+        print(f"[WARN] The Hanover: {e}")
+    return jobs
+
+
+# --- AI SCORING ---
+class JobScore(BaseModel):
+    score: int = Field(ge=1, le=5, description="Match score from 1 (poor/excluded) to 5 (strong Texas/Remote leadership fit)")
+    reason: str = Field(description="One-sentence explanation of the score")
+
+
+def score_new_jobs(new_jobs):
+    api_key = os.getenv("GEMINI_API_KEY")
+    if not api_key or not new_jobs:
+        for job in new_jobs:
+            if is_leadership_role(job["title"]):
+                job["ai_score"] = 4
+                job["ai_reason"] = "Texas/Remote leadership role (heuristic score; add GEMINI_API_KEY for AI analysis)"
+            else:
+                job["ai_score"] = 2
+                job["ai_reason"] = "Texas/Remote role (heuristic score)"
+        return new_jobs
+
+    client = genai.Client(api_key=api_key)
+
+    for job in new_jobs:
+        leadership_flag = "YES" if is_leadership_role(job["title"]) else "NO"
+        prompt = (
+            f"Score this job posting from 1 to 5 against the candidate criteria.\n\n"
+            f"Criteria:\n{TARGET_CRITERIA}\n\n"
+            f"Job:\nCompany: {job['company']}\nTitle: {job['title']}\n"
+            f"Location: {job['location']}\nDetected Leadership Title: {leadership_flag}"
+        )
+        try:
+            response = client.models.generate_content(
+                model=GEMINI_MODEL,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_schema=JobScore,
+                    temperature=0.1,
+                ),
+            )
+            result = JobScore.model_validate_json(response.text)
+            job["ai_score"] = result.score
+            job["ai_reason"] = result.reason
+        except Exception as e:
+            print(f"[WARN] Gemini scoring failed for {job['title']}: {e}")
+            job["ai_score"] = 4 if is_leadership_role(job["title"]) else 2
+            job["ai_reason"] = "Scoring error (used leadership fallback)"
+
+    return new_jobs
+
+
+# --- EXCEL EXPORT ---
+def write_excel_report(rows, updated_at):
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Texas & Remote Jobs"
+
+    # Styling palette (slate navy header, soft green NEW badge, subtle zebra rows)
+    header_fill = PatternFill(start_color="1E293B", end_color="1E293B", fill_type="solid")
+    header_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+    zebra_fill = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
+    new_fill = PatternFill(start_color="DCFCE7", end_color="DCFCE7", fill_type="solid")
+    new_font = Font(name="Calibri", size=10, bold=True, color="166534")
+    open_font = Font(name="Calibri", size=10, color="475569")
+    link_font = Font(name="Calibri", size=10, color="2563EB", underline="single")
+    body_font = Font(name="Calibri", size=10, color="0F172A")
+    title_font = Font(name="Calibri", size=14, bold=True, color="0F172A")
+    meta_font = Font(name="Calibri", size=10, italic=True, color="475569")
+    thin_border = Border(bottom=Side(style="thin", color="E2E8F0"))
+
+    # Title banner rows
+    ws["A1"] = "Texas & Remote Job Tracker"
+    ws["A1"].font = title_font
+    ws["A2"] = f"Last Updated: {updated_at} | Total Jobs: {len(rows)}"
+    ws["A2"].font = meta_font
+
+    headers = [
+        "Status", "Score", "Leadership", "Company", "Job Title",
+        "Location", "AI Notes", "Posted", "First Seen", "Apply Link",
+    ]
+    header_row = 4
+    for col_idx, h in enumerate(headers, start=1):
+        cell = ws.cell(row=header_row, column=col_idx, value=h)
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = Alignment(horizontal="center" if col_idx <= 3 else "left", vertical="center")
+    ws.row_dimensions[header_row].height = 24
+
+    for idx, r in enumerate(rows, start=header_row + 1):
+        is_lead = "Yes" if is_leadership_role(r["title"]) else ""
+        score_val = r["ai_score"] if isinstance(r.get("ai_score"), int) else ""
+        values = [
+            r["status"],
+            score_val,
+            is_lead,
+            r["company"],
+            r["title"],
+            r["location"],
+            r.get("ai_reason", ""),
+            r.get("posted", "") or "—",
+            r["first_seen"],
+            r["url"],
+        ]
+        for col_idx, val in enumerate(values, start=1):
+            cell = ws.cell(row=idx, column=col_idx, value=val)
+            cell.border = thin_border
+            if idx % 2 == 1:
+                cell.fill = zebra_fill
+
+            if col_idx == 1:
+                cell.alignment = Alignment(horizontal="center", vertical="center")
+                if val == "NEW":
+                    cell.fill = new_fill
+                    cell.font = new_font
+                else:
+                    cell.font = open_font
+            elif col_idx in (2, 3):
+                cell.alignment = Alignment(horizontal="center", vertical="center")
+                cell.font = Font(name="Calibri", size=10, bold=bool(val), color="7C3AED" if col_idx == 3 else "0F172A")
+            elif col_idx == 5:
+                cell.hyperlink = r["url"]
+                cell.font = link_font
+                cell.alignment = Alignment(vertical="center", wrap_text=True)
+            elif col_idx == 10:
+                cell.hyperlink = r["url"]
+                cell.font = link_font
+                cell.alignment = Alignment(vertical="center")
+            else:
+                cell.font = body_font
+                cell.alignment = Alignment(vertical="center", wrap_text=(col_idx in (6, 7)))
+
+    # Set clean column widths, freeze header, and turn on AutoFilter
+    col_widths = [11, 9, 13, 18, 42, 28, 46, 16, 20, 36]
+    for col_idx, width in enumerate(col_widths, start=1):
+        ws.column_dimensions[get_column_letter(col_idx)].width = width
+
+    ws.freeze_panes = "A5"
+    ws.auto_filter.ref = f"A{header_row}:J{max(header_row, header_row + len(rows))}"
+
+    wb.save(REPORT_XLSX_FILE)
+
+
+# --- INTERACTIVE AUTO-REFRESHING HTML REPORT ---
+def write_html_report(rows, updated_at_iso, updated_at_display):
+    # Enrich rows with leadership flag for client-side filtering & sorting
+    export_rows = []
+    for r in rows:
+        export_rows.append({
+            "status": r["status"],
+            "ai_score": r["ai_score"] if isinstance(r.get("ai_score"), int) else 0,
+            "leadership": is_leadership_role(r["title"]),
+            "company": r["company"],
+            "title": r["title"],
+            "location": r["location"],
+            "ai_reason": r.get("ai_reason", ""),
+            "posted": r.get("posted", "") or "—",
+            "first_seen": r["first_seen"],
+            "url": r["url"],
+        })
+
+    payload = {
+        "updated_at_iso": updated_at_iso,
+        "updated_at_display": updated_at_display,
+        "total_jobs": len(export_rows),
+        "jobs": export_rows,
+    }
+
+    with open(DATA_JSON_FILE, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2)
+
+    embedded_json = json.dumps(payload).replace("</", "<\\/")
+
+    doc = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta http-equiv="refresh" content="3600">
+  <title>Texas &amp; Remote Job Tracker</title>
+  <style>
+    :root {{
+      --bg: #f8fafc;
+      --card: #ffffff;
+      --text: #0f172a;
+      --muted: #475569;
+      --border: #e2e8f0;
+      --header: #1e293b;
+      --accent: #2563eb;
+      --green: #16a34a;
+      --purple: #7c3aed;
+    }}
+    * {{ box-sizing: border-box; }}
+    body {{
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      margin: 0; padding: 20px; background: var(--bg); color: var(--text);
+    }}
+    .container {{ max-width: 1440px; margin: 0 auto; }}
+    .top-bar {{
+      display: flex; flex-wrap: wrap; justify-content: space-between;
+      align-items: flex-start; gap: 16px; margin-bottom: 16px;
+    }}
+    h1 {{ margin: 0 0 6px 0; font-size: 24px; }}
+    .timestamps {{ font-size: 13px; color: var(--muted); line-height: 1.5; }}
+    .timestamps strong {{ color: var(--text); }}
+    .actions {{ display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }}
+    .btn {{
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 9px 14px; border-radius: 6px; font-size: 13px; font-weight: 600;
+      text-decoration: none; cursor: pointer; border: 1px solid transparent;
+    }}
+    .btn-excel {{ background: #15803d; color: #fff; }}
+    .btn-excel:hover {{ background: #166534; }}
+    .btn-secondary {{ background: #fff; color: var(--text); border-color: #cbd5e1; }}
+    .btn-secondary:hover {{ background: #f1f5f9; }}
+    .controls {{
+      display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 14px;
+      background: var(--card); padding: 12px; border-radius: 8px;
+      box-shadow: 0 1px 2px rgba(0,0,0,0.06); align-items: center;
+    }}
+    .controls input, .controls select {{
+      padding: 8px 10px; border: 1px solid #cbd5e1; border-radius: 6px;
+      font-size: 14px; background: #fff; color: var(--text);
+    }}
+    .controls input {{ flex: 1 1 240px; }}
+    .count-pill {{
+      margin-left: auto; font-size: 13px; font-weight: 600; color: var(--muted);
+    }}
+    .table-wrap {{
+      overflow-x: auto; background: var(--card); border-radius: 8px;
+      box-shadow: 0 1px 3px rgba(0,0,0,0.08);
+    }}
+    table {{ width: 100%; border-collapse: collapse; min-width: 900px; }}
+    th, td {{
+      padding: 10px 12px; border-bottom: 1px solid var(--border);
+      text-align: left; font-size: 14px; vertical-align: top;
+    }}
+    th {{
+      background: var(--header); color: #fff; position: sticky; top: 0;
+      cursor: pointer; user-select: none; white-space: nowrap;
+    }}
+    th:hover {{ background: #334155; }}
+    th .sort-arrow {{ font-size: 11px; margin-left: 5px; opacity: 0.7; }}
+    th.active-sort .sort-arrow {{ opacity: 1; color: #93c5fd; }}
+    tr:hover {{ background: #f1f5f9; }}
+    a.job-link {{ color: var(--accent); text-decoration: none; font-weight: 500; }}
+    a.job-link:hover {{ text-decoration: underline; }}
+    .badge {{
+      display: inline-block; padding: 3px 8px; border-radius: 4px;
+      font-size: 11px; font-weight: 700; color: #fff;
+    }}
+    .badge-new {{ background: var(--green); }}
+    .badge-open {{ background: #64748b; }}
+    .badge-lead {{ background: var(--purple); margin-left: 6px; }}
+    .score-cell {{ font-weight: 700; text-align: center; white-space: nowrap; }}
+    .empty-msg {{ text-align: center; padding: 28px; color: var(--muted); }}
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="top-bar">
+      <div>
+        <h1>Texas &amp; Remote Job Tracker</h1>
+        <div class="timestamps">
+          <div>Data Last Updated: <strong id="dataUpdated">Loading...</strong></div>
+          <div>Page Last Refreshed: <strong id="pageRefreshed">Loading...</strong> <span id="refreshStatus"></span></div>
+        </div>
+      </div>
+      <div class="actions">
+        <a class="btn btn-excel" href="{REPORT_XLSX_FILE}" download="{REPORT_XLSX_FILE}">&#128229; Export to Excel (.xlsx)</a>
+        <button class="btn btn-secondary" id="exportCsvBtn" type="button">Export Filtered View (.csv)</button>
+        <button class="btn btn-secondary" id="refreshBtn" type="button">&#8635; Refresh Now</button>
+      </div>
+    </div>
+
+    <div class="controls">
+      <input type="text" id="searchInput" placeholder="Search title, company, location, or notes...">
+      <select id="companyFilter"><option value="">All Companies</option></select>
+      <select id="quickFilter">
+        <option value="all">All Postings</option>
+        <option value="new">NEW Only</option>
+        <option value="leadership">Leadership Only</option>
+        <option value="texas">Texas Locations</option>
+        <option value="remote">Remote Locations</option>
+      </select>
+      <span class="count-pill" id="rowCount">0 jobs</span>
+    </div>
+
+    <div class="table-wrap">
+      <table id="jobsTable">
+        <thead>
+          <tr>
+            <th data-key="status">Status <span class="sort-arrow">&#8597;</span></th>
+            <th data-key="ai_score" class="active-sort">Score <span class="sort-arrow">&#9660;</span></th>
+            <th data-key="company">Company <span class="sort-arrow">&#8597;</span></th>
+            <th data-key="title">Title <span class="sort-arrow">&#8597;</span></th>
+            <th data-key="location">Location <span class="sort-arrow">&#8597;</span></th>
+            <th data-key="ai_reason">AI Notes <span class="sort-arrow">&#8597;</span></th>
+            <th data-key="posted">Posted <span class="sort-arrow">&#8597;</span></th>
+            <th data-key="first_seen">First Seen <span class="sort-arrow">&#8597;</span></th>
+          </tr>
+        </thead>
+        <tbody id="tableBody"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <script>
+    const INITIAL_DATA = {embedded_json};
+    let allJobs = INITIAL_DATA.jobs || [];
+    let currentSort = {{ key: "ai_score", dir: "desc" }};
+
+    function escapeHtml(str) {{
+      return String(str ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }}
+
+    function formatLocalTime(isoOrDate) {{
+      const d = isoOrDate ? new Date(isoOrDate) : new Date();
+      if (isNaN(d.getTime())) return String(isoOrDate || "");
+      return d.toLocaleString(undefined, {{
+        year: "numeric", month: "short", day: "numeric",
+        hour: "numeric", minute: "2-digit", second: "2-digit", timeZoneName: "short"
+      }});
+    }}
+
+    function populateCompanies() {{
+      const sel = document.getElementById("companyFilter");
+      const current = sel.value;
+      const companies = [...new Set(allJobs.map(j => j.company))].sort();
+      sel.innerHTML = '<option value="">All Companies</option>' +
+        companies.map(c => `<option value="${{escapeHtml(c)}}">${{escapeHtml(c)}}</option>`).join("");
+      sel.value = current;
+    }}
+
+    function getFilteredSortedJobs() {{
+      const q = document.getElementById("searchInput").value.trim().toLowerCase();
+      const comp = document.getElementById("companyFilter").value;
+      const quick = document.getElementById("quickFilter").value;
+
+      let list = allJobs.filter(j => {{
+        if (comp && j.company !== comp) return false;
+        if (quick === "new" && j.status !== "NEW") return false;
+        if (quick === "leadership" && !j.leadership) return false;
+        if (quick === "texas" && !/texas|\btx\b|dallas|richardson|plano|irving|houston|austin|san antonio|fort worth/i.test(j.location + " " + j.title)) return false;
+        if (quick === "remote" && !/remote|work from home|wfh|virtual/i.test(j.location + " " + j.title)) return false;
+        if (q) {{
+          const hay = `${{j.company}} ${{j.title}} ${{j.location}} ${{j.ai_reason}} ${{j.status}}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }}
+        return true;
+      }});
+
+      const {{ key, dir }} = currentSort;
+      const mult = dir === "asc" ? 1 : -1;
+      list.sort((a, b) => {{
+        if (key === "ai_score") {{
+          const diff = (Number(a.ai_score) || 0) - (Number(b.ai_score) || 0);
+          if (diff !== 0) return diff * mult;
+          if (a.status !== b.status) return a.status === "NEW" ? -1 : 1;
+          return a.company.localeCompare(b.company);
+        }}
+        if (key === "status") {{
+          const av = a.status === "NEW" ? 0 : 1;
+          const bv = b.status === "NEW" ? 0 : 1;
+          if (av !== bv) return (av - bv) * mult;
+        }}
+        const av = String(a[key] ?? "").toLowerCase();
+        const bv = String(b[key] ?? "").toLowerCase();
+        return av.localeCompare(bv) * mult;
+      }});
+
+      return list;
+    }}
+
+    function renderTable() {{
+      const list = getFilteredSortedJobs();
+      const tbody = document.getElementById("tableBody");
+      document.getElementById("rowCount").textContent = `${{list.length}} of ${{allJobs.length}} jobs`;
+
+      if (!list.length) {{
+        tbody.innerHTML = '<tr><td colspan="8" class="empty-msg">No matching jobs found.</td></tr>';
+        return;
+      }}
+
+      tbody.innerHTML = list.map(j => {{
+        const statusCls = j.status === "NEW" ? "badge-new" : "badge-open";
+        const scoreText = j.ai_score ? `${{j.ai_score}}/5` : "—";
+        const leadBadge = j.leadership ? '<span class="badge badge-lead">LEADERSHIP</span>' : "";
+        return `
+          <tr>
+            <td><span class="badge ${{statusCls}}">${{escapeHtml(j.status)}}</span></td>
+            <td class="score-cell">${{escapeHtml(scoreText)}}</td>
+            <td>${{escapeHtml(j.company)}}</td>
+            <td><a class="job-link" href="${{escapeHtml(j.url)}}" target="_blank" rel="noopener">${{escapeHtml(j.title)}}</a>${{leadBadge}}</td>
+            <td>${{escapeHtml(j.location)}}</td>
+            <td>${{escapeHtml(j.ai_reason)}}</td>
+            <td>${{escapeHtml(j.posted)}}</td>
+            <td>${{escapeHtml(j.first_seen)}}</td>
+          </tr>`;
+      }}).join("");
+    }}
+
+    function updateSortHeaders() {{
+      document.querySelectorAll("th[data-key]").forEach(th => {{
+        const arrow = th.querySelector(".sort-arrow");
+        if (th.dataset.key === currentSort.key) {{
+          th.classList.add("active-sort");
+          arrow.innerHTML = currentSort.dir === "asc" ? "&#9650;" : "&#9660;";
+        }} else {{
+          th.classList.remove("active-sort");
+          arrow.innerHTML = "&#8597;";
+        }}
+      }});
+    }}
+
+    async function refreshData(isManual = false) {{
+      const statusEl = document.getElementById("refreshStatus");
+      if (isManual) statusEl.textContent = "(refreshing...)";
+      try {{
+        const resp = await fetch("{DATA_JSON_FILE}?t=" + Date.now(), {{ cache: "no-store" }});
+        if (resp.ok) {{
+          const data = await resp.json();
+          allJobs = data.jobs || [];
+          document.getElementById("dataUpdated").textContent = formatLocalTime(data.updated_at_iso) || data.updated_at_display;
+          populateCompanies();
+          renderTable();
+        }}
+      }} catch (e) {{
+        // Fallback to embedded data when opened locally via file://
+      }}
+      document.getElementById("pageRefreshed").textContent = formatLocalTime(new Date());
+      statusEl.textContent = "(auto-refreshes every 15 min)";
+    }}
+
+    function exportFilteredCsv() {{
+      const list = getFilteredSortedJobs();
+      const headers = ["Status", "Score", "Leadership", "Company", "Title", "Location", "AI Notes", "Posted", "First Seen", "URL"];
+      const csvRows = [headers.join(",")];
+      list.forEach(j => {{
+        const vals = [
+          j.status, j.ai_score || "", j.leadership ? "Yes" : "",
+          j.company, j.title, j.location, j.ai_reason, j.posted, j.first_seen, j.url
+        ].map(v => `"${{String(v ?? "").replace(/"/g, '""')}}"`);
+        csvRows.push(vals.join(","));
+      }});
+      const blob = new Blob([csvRows.join("\\n")], {{ type: "text/csv;charset=utf-8;" }});
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(blob);
+      link.download = "texas_jobs_filtered.csv";
+      link.click();
+    }}
+
+    // Bind events
+    document.querySelectorAll("th[data-key]").forEach(th => {{
+      th.addEventListener("click", () => {{
+        const key = th.dataset.key;
+        if (currentSort.key === key) {{
+          currentSort.dir = currentSort.dir === "asc" ? "desc" : "asc";
+        }} else {{
+          currentSort.key = key;
+          currentSort.dir = (key === "ai_score" || key === "first_seen") ? "desc" : "asc";
+        }}
+        updateSortHeaders();
+        renderTable();
+      }});
+    }});
+
+    document.getElementById("searchInput").addEventListener("input", renderTable);
+    document.getElementById("companyFilter").addEventListener("change", renderTable);
+    document.getElementById("quickFilter").addEventListener("change", renderTable);
+    document.getElementById("refreshBtn").addEventListener("click", () => refreshData(true));
+    document.getElementById("exportCsvBtn").addEventListener("click", exportFilteredCsv);
+
+    // Initial render + automatic live refresh every 15 minutes
+    document.getElementById("dataUpdated").textContent = formatLocalTime(INITIAL_DATA.updated_at_iso) || INITIAL_DATA.updated_at_display;
+    document.getElementById("pageRefreshed").textContent = formatLocalTime(new Date());
+    populateCompanies();
+    updateSortHeaders();
+    renderTable();
+    refreshData(false);
+    setInterval(() => refreshData(false), 15 * 60 * 1000);
+  </script>
+</body>
+</html>"""
+
+    with open(HTML_REPORT_FILE, "w", encoding="utf-8") as f:
+        f.write(doc)
+
+
+# --- NOTIFICATIONS ---
+def send_slack_alert(alert_jobs):
+    webhook_url = os.getenv("SLACK_WEBHOOK_URL")
+    if not webhook_url:
+        return
+
+    lines = [f"*Found {len(alert_jobs)} high-scoring NEW Texas/Remote job posting(s):*"]
+    for job in alert_jobs:
+        lines.append(
+            f"• *[{job['ai_score']}/5]* *{job['company']}* — <{job['url']}|{job['title']}> ({job['location']})\n"
+            f"   _{job['ai_reason']}_"
+        )
+
+    try:
+        r = requests.post(webhook_url, json={"text": "\n".join(lines)}, timeout=15)
+        r.raise_for_status()
+        print("Slack alert sent.")
+    except Exception as e:
+        print(f"[WARN] Slack notification failed: {e}")
+
+
+def send_email_alert(alert_jobs):
+    sender = os.getenv("EMAIL_SENDER")
+    password = os.getenv("EMAIL_PASSWORD")
+    recipient = os.getenv("EMAIL_RECIPIENT", sender)
+    if not (sender and password and recipient):
+        return
+
+    lines = [f"Found {len(alert_jobs)} high-scoring NEW Texas/Remote job posting(s):\n"]
+    for job in alert_jobs:
+        lines.append(
+            f"- [{job['ai_score']}/5] {job['company']} | {job['title']} ({job['location']})\n"
+            f"  Why: {job['ai_reason']}\n"
+            f"  {job['url']}"
+        )
+
+    msg = EmailMessage()
+    msg["Subject"] = f"Texas & Remote Job Tracker: {len(alert_jobs)} Top New Posting(s)"
+    msg["From"] = sender
+    msg["To"] = recipient
+    msg.set_content("\n".join(lines))
+
+    try:
+        with smtplib.SMTP("smtp.gmail.com", 587) as server:
+            server.ehlo()
+            server.starttls()
+            server.ehlo()
+            server.login(sender, password)
+            server.send_message(msg)
+        print("Email alert sent.")
+    except Exception as e:
+        print(f"[WARN] Email notification failed: {e}")
+
+
+# --- MAIN PIPELINE ---
+def run_tracker():
+    seen = {}
+    if os.path.exists(STATE_FILE):
+        with open(STATE_FILE, "r", encoding="utf-8") as f:
+            seen = json.load(f)
+
+    raw_jobs = []
+    for company, base_url, tenant, site, default_loc in WORKDAY_SITES:
+        raw_jobs.extend(fetch_workday(company, base_url, tenant, site, default_loc))
+
+    for company, base_url, site_num in ORACLE_HCM_SITES:
+        raw_jobs.extend(fetch_oracle_hcm(company, base_url, site_num))
+
+    for company, base_url in ICIMS_SITES:
+        raw_jobs.extend(fetch_icims(company, base_url))
+
+    raw_jobs.extend(fetch_metlife())
+    raw_jobs.extend(fetch_massmutual())
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        page = browser.new_page()
+        raw_jobs.extend(fetch_state_farm(page))
+        raw_jobs.extend(fetch_axa_xl(page))
+        raw_jobs.extend(fetch_hanover(page))
+        browser.close()
+
+    # Deduplicate, exclude tech roles, and keep ONLY Texas or US Remote roles
+    fetched = {}
+    for job in raw_jobs:
+        if is_excluded_tech_role(job["title"]):
+            continue
+        if not is_texas_or_remote(job["title"], job.get("location", "")):
+            continue
+        fetched[job["unique_key"]] = job
+
+    now_dt = datetime.now(timezone.utc)
+    now_iso = now_dt.isoformat()
+    now_display = now_dt.strftime("%Y-%m-%d %H:%M UTC")
+    rows = []
+
+    for key, job in fetched.items():
+        if key not in seen:
+            status = "NEW"
+            seen[key] = {"first_seen": now_display, "title": job["title"]}
+        else:
+            status = "OPEN"
+
+        rows.append({
+            "status": status,
+            "first_seen": seen[key]["first_seen"],
+            "company": job["company"],
+            "title": job["title"],
+            "location": job["location"],
+            "posted": job["posted"],
+            "url": job["url"],
+        })
+
+    new_jobs = [r for r in rows if r["status"] == "NEW"]
+    score_new_jobs(new_jobs)
+
+    for r in rows:
+        r.setdefault("ai_score", "")
+        r.setdefault("ai_reason", "")
+
+    # Default sort: NEW first, highest AI score, leadership roles, company
+    rows.sort(
+        key=lambda x: (
+            0 if x["status"] == "NEW" else 1,
+            -(x["ai_score"] if isinstance(x["ai_score"], int) else 0),
+            0 if is_leadership_role(x["title"]) else 1,
+            x["company"],
+            x["title"],
+        )
+    )
+
+    with open(STATE_FILE, "w", encoding="utf-8") as f:
+        json.dump(seen, f, indent=2)
+
+    fieldnames = [
+        "status", "ai_score", "ai_reason", "first_seen",
+        "company", "title", "location", "posted", "url",
+    ]
+    with open(REPORT_CSV_FILE, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(rows)
+
+    write_excel_report(rows, now_display)
+    write_html_report(rows, now_iso, now_display)
+
+    alert_jobs = [
+        j for j in new_jobs
+        if isinstance(j.get("ai_score"), int) and j["ai_score"] >= MIN_ALERT_SCORE
+    ]
+    alert_jobs.sort(key=lambda x: x["ai_score"], reverse=True)
+
+    if alert_jobs:
+        send_slack_alert(alert_jobs)
+        send_email_alert(alert_jobs)
+
+    print(f"Done: {len(rows)} Texas/Remote non-tech jobs tracked ({len(new_jobs)} NEW, {len(alert_jobs)} alerted).")
+
+
+if __name__ == "__main__":
+    run_tracker()
