@@ -4,8 +4,9 @@ import json
 import os
 import re
 import smtplib
+import time
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from urllib.parse import quote_plus, urljoin
 
@@ -23,6 +24,7 @@ from pydantic import BaseModel, Field
 KEYWORDS = ["claims", "operations", "director", "vice president", "avp", "manager"]
 MAX_RESULTS_PER_QUERY = 100   # Paginate up to 100 results per keyword per site
 MAX_DALLAS_RESULTS = 300      # Pull all open City of Dallas roles (up to 300)
+MAX_POSTING_AGE_DAYS = 60     # Exclude postings older than 60 days when posting date is known
 
 STATE_FILE = "seen_jobs.json"
 DATA_JSON_FILE = "jobs_data.json"
@@ -137,6 +139,31 @@ ICIMS_SITES = [
 HANOVER_DAYFORCE_URL = "https://jobs.dayforcehcm.com/en-US/hanover/CANDIDATEPORTAL"
 
 
+# --- HTTP RETRY HELPER (429 / TRANSIENT BACKOFF FOR ALL SITES) ---
+def request_with_retry(client, method, url, label="", max_retries=3, **kwargs):
+    """Sends an HTTP request with automatic retry + backoff on 429 / 502 / 503 / 504."""
+    last_resp = None
+    for attempt in range(max_retries):
+        resp = client.request(method, url, **kwargs)
+        last_resp = resp
+        if resp.status_code in (429, 502, 503, 504):
+            retry_after = resp.headers.get("Retry-After", "")
+            try:
+                wait_sec = int(float(retry_after))
+            except (ValueError, TypeError):
+                wait_sec = 5 * (2 ** attempt)
+            wait_sec = max(2, min(wait_sec, 30))
+            if attempt < max_retries - 1:
+                print(
+                    f"[INFO] {label or url} returned {resp.status_code}. "
+                    f"Waiting {wait_sec}s before retry ({attempt + 1}/{max_retries - 1})..."
+                )
+                time.sleep(wait_sec)
+                continue
+        return resp
+    return last_resp
+
+
 # --- HELPERS ---
 def is_excluded_tech_role(title):
     """Whole-word match so 'it' does not accidentally exclude 'Audit', 'Transit', 'Permit', or 'Unit'."""
@@ -192,6 +219,72 @@ def is_texas_or_remote(title, location):
     return is_texas_location(combined) or is_remote_location(combined)
 
 
+def is_within_max_age(posted_str, max_days=MAX_POSTING_AGE_DAYS, now_dt=None):
+    """
+    Returns True if posting date is unknown/unparseable OR within `max_days` (default 60 days).
+    Returns False ONLY when a known posting date is clearly older than `max_days`.
+    """
+    if not posted_str:
+        return True
+    raw = str(posted_str).strip()
+    if not raw or raw in {"—", "-", "N/A", "n/a"}:
+        return True
+
+    now = now_dt or datetime.now(timezone.utc)
+    low = raw.lower()
+
+    # 1. Relative phrases (e.g., Workday: "Posted Today", "Posted 14 Days Ago", "Posted 30+ Days Ago")
+    if "today" in low or "yesterday" in low or "just posted" in low:
+        return True
+
+    m_days = re.search(r"(\d+)\s*(\+)?\s*day", low)
+    if m_days:
+        days = int(m_days.group(1))
+        has_plus = bool(m_days.group(2))
+        # "30+ Days Ago" is ambiguous (could be 31–59 days), so only exclude if base > max_days or >= max_days with "+"
+        if has_plus:
+            return days < max_days
+        return days <= max_days
+
+    m_weeks = re.search(r"(\d+)\s*\+?\s*week", low)
+    if m_weeks:
+        return (int(m_weeks.group(1)) * 7) <= max_days
+
+    m_months = re.search(r"(\d+)\s*(\+)?\s*month", low)
+    if m_months:
+        months = int(m_months.group(1))
+        has_plus = bool(m_months.group(2))
+        if has_plus:
+            return (months * 30) < max_days
+        return (months * 30) <= max_days
+
+    if re.search(r"\d+\s*\+?\s*year", low):
+        return False
+
+    # 2. ISO / standard calendar dates (e.g., "2026-12-12", "2026-10-01T14:30:00Z", "12/01/2026", "Oct 15, 2026")
+    # Clean common prefixes like "Posted on " or "Posted "
+    cleaned = re.sub(r"^(posted\s*(on)?\s*:?\s*)", "", raw, flags=re.I).strip()
+
+    # Try ISO format first (handles YYYY-MM-DD and YYYY-MM-DDTHH:MM:SS...)
+    iso_match = re.search(r"(\d{4}-\d{2}-\d{2})", cleaned)
+    if iso_match:
+        try:
+            dt = datetime.strptime(iso_match.group(1), "%Y-%m-%d").replace(tzinfo=timezone.utc)
+            return (now - dt) <= timedelta(days=max_days)
+        except ValueError:
+            pass
+
+    for fmt in ("%m/%d/%Y", "%m-%d-%Y", "%b %d, %Y", "%B %d, %Y", "%d %b %Y", "%d %B %Y"):
+        try:
+            dt = datetime.strptime(cleaned, fmt).replace(tzinfo=timezone.utc)
+            return (now - dt) <= timedelta(days=max_days)
+        except ValueError:
+            continue
+
+    # Unknown format -> keep the job
+    return True
+
+
 # --- FETCHERS ---
 def fetch_workday(company, base_url, tenant, site, default_location="", pull_all=False):
     url = f"{base_url}/wday/cxs/{tenant}/{site}/jobs"
@@ -210,9 +303,9 @@ def fetch_workday(company, base_url, tenant, site, default_location="", pull_all
         "Origin": base_url,
         "Referer": portal_url,
     })
-    # Warm up session cookies (required by some Workday tenants like City of Dallas)
     try:
-        session.get(portal_url, timeout=15)
+        request_with_retry(session, "GET", portal_url, label=f"{company} warmup", timeout=15)
+        time.sleep(1)
     except Exception:
         pass
 
@@ -221,7 +314,11 @@ def fetch_workday(company, base_url, tenant, site, default_location="", pull_all
         while offset < max_results:
             payload = {"appliedFacets": {}, "limit": page_size, "offset": offset, "searchText": term}
             try:
-                r = session.post(url, json=payload, timeout=20)
+                r = request_with_retry(
+                    session, "POST", url,
+                    label=f"{company} ({term or 'ALL'})",
+                    json=payload, timeout=20,
+                )
                 r.raise_for_status()
                 data = r.json()
                 postings = data.get("jobPostings", [])
@@ -248,6 +345,7 @@ def fetch_workday(company, base_url, tenant, site, default_location="", pull_all
                 offset += page_size
                 if len(postings) < page_size or (total and offset >= total):
                     break
+                time.sleep(2.0 if pull_all else 0.8)  # Polite pacing to avoid 429
             except Exception as e:
                 print(f"[WARN] {company} ({term or 'ALL'}, offset={offset}): {e}")
                 break
@@ -255,7 +353,7 @@ def fetch_workday(company, base_url, tenant, site, default_location="", pull_all
 
 
 def fetch_city_of_dallas_playwright(page):
-    """Reliable Playwright fallback for City of Dallas using domcontentloaded (never hangs on networkidle)."""
+    """Reliable Playwright fallback for City of Dallas using domcontentloaded."""
     base = "https://dallascityhall.wd5.myworkdayjobs.com"
     url = f"{base}/en-US/CODCareers"
     jobs = []
@@ -263,9 +361,8 @@ def fetch_city_of_dallas_playwright(page):
     try:
         page.goto(url, wait_until="domcontentloaded", timeout=30000)
         page.wait_for_selector("a[data-automation-id='jobTitle']", timeout=20000)
-        for _ in range(15):  # Up to 15 pages (~300 jobs)
-            page.wait_for_timeout(1200)
-            cards = page.locator("li.css-1q2dra3, li[class*='css-']").all()
+        for _ in range(15):
+            page.wait_for_timeout(1500)
             links = page.locator("a[data-automation-id='jobTitle']").all()
             if not links:
                 break
@@ -279,9 +376,7 @@ def fetch_city_of_dallas_playwright(page):
                 if job_id in seen_ids:
                     continue
                 seen_ids.add(job_id)
-                # Try to grab posted date and location text from parent card
                 posted = ""
-                loc = "Dallas, TX"
                 try:
                     card_text = link.locator("xpath=ancestor::li[1]").inner_text()
                     m_post = re.search(r"(Posted\s+[^\n]+)", card_text, re.I)
@@ -293,7 +388,7 @@ def fetch_city_of_dallas_playwright(page):
                     "unique_key": f"City of Dallas:{job_id}",
                     "company": "City of Dallas",
                     "title": title,
-                    "location": loc,
+                    "location": "Dallas, TX",
                     "posted": posted,
                     "url": full_url,
                 })
@@ -307,7 +402,7 @@ def fetch_city_of_dallas_playwright(page):
 
 
 def fetch_oracle_hcm(company, base_url, site_number):
-    """Reusable fetcher for Oracle Cloud HCM (Chubb & Chase/JPMC)."""
+    """Reusable fetcher for Oracle Cloud HCM (Chubb & Chase/JPMC) with 429 retry/backoff."""
     url = f"{base_url}/hcmRestApi/resources/latest/recruitingCEJobRequisitions"
     jobs = []
     queries = []
@@ -315,6 +410,9 @@ def fetch_oracle_hcm(company, base_url, site_number):
         queries.append(f"{kw} Texas".strip())
         queries.append(f"{kw} Remote".strip())
     page_size = 25
+
+    session = requests.Session()
+    session.headers.update(HEADERS)
 
     for term in queries:
         offset = 0
@@ -325,7 +423,11 @@ def fetch_oracle_hcm(company, base_url, site_number):
                 "finder": f"findReqs;siteNumber={site_number},limit={page_size},offset={offset},keyword={term}",
             }
             try:
-                r = requests.get(url, params=params, headers=HEADERS, timeout=20)
+                r = request_with_retry(
+                    session, "GET", url,
+                    label=f"{company} ({term})",
+                    params=params, timeout=20,
+                )
                 r.raise_for_status()
                 items = r.json().get("items", [])
                 reqs = items[0].get("requisitionList", []) if items else []
@@ -355,6 +457,7 @@ def fetch_oracle_hcm(company, base_url, site_number):
                 offset += page_size
                 if len(reqs) < page_size:
                     break
+                time.sleep(0.6)
             except Exception as e:
                 print(f"[WARN] {company} ({term}, offset={offset}): {e}")
                 break
@@ -364,6 +467,8 @@ def fetch_oracle_hcm(company, base_url, site_number):
 def fetch_icims(company, base_url):
     jobs = []
     search_terms = KEYWORDS if KEYWORDS else [""]
+    session = requests.Session()
+    session.headers.update(HEADERS)
 
     for term in search_terms:
         for geo in ("Texas", "Remote"):
@@ -371,7 +476,11 @@ def fetch_icims(company, base_url):
             for page_num in range(2):
                 url = f"{base_url}/jobs/search?pr={page_num}&ss=1&searchKeyword={quote_plus(query_term)}&in_iframe=1"
                 try:
-                    r = requests.get(url, headers=HEADERS, timeout=20)
+                    r = request_with_retry(
+                        session, "GET", url,
+                        label=f"{company} ({query_term})",
+                        timeout=20,
+                    )
                     r.raise_for_status()
                     soup = BeautifulSoup(r.text, "html.parser")
                     links = soup.select("a.iCIMS_Anchor")
@@ -403,6 +512,7 @@ def fetch_icims(company, base_url):
                         })
                     if found == 0:
                         break
+                    time.sleep(0.6)
                 except Exception as e:
                     print(f"[WARN] {company} ({query_term}, p={page_num}): {e}")
                     break
@@ -414,6 +524,8 @@ def fetch_metlife():
     jobs = []
     search_terms = KEYWORDS if KEYWORDS else [""]
     skip_labels = {"apply", "apply now", "view details", "save", "share"}
+    session = requests.Session()
+    session.headers.update(HEADERS)
 
     for term in search_terms:
         for geo in ("Texas", "Remote"):
@@ -423,7 +535,11 @@ def fetch_metlife():
                 f"?jobRecordsPerPage={MAX_RESULTS_PER_QUERY}&listFilterMode=1"
             )
             try:
-                r = requests.get(url, headers=HEADERS, timeout=20)
+                r = request_with_retry(
+                    session, "GET", url,
+                    label=f"MetLife ({query_term})",
+                    timeout=20,
+                )
                 r.raise_for_status()
                 soup = BeautifulSoup(r.text, "html.parser")
                 for link in soup.select("a[href*='/JobDetail/']"):
@@ -451,6 +567,7 @@ def fetch_metlife():
                         "posted": "",
                         "url": href.split("?")[0],
                     })
+                time.sleep(0.6)
             except Exception as e:
                 print(f"[WARN] MetLife ({query_term}): {e}")
     return jobs
@@ -460,6 +577,8 @@ def fetch_massmutual():
     base = "https://careers.massmutual.com"
     jobs = []
     search_terms = KEYWORDS if KEYWORDS else [""]
+    session = requests.Session()
+    session.headers.update(HEADERS)
 
     for term in search_terms:
         for geo in ("Texas", "Remote"):
@@ -467,7 +586,11 @@ def fetch_massmutual():
             for page_num in range(1, 3):
                 url = f"{base}/search-jobs/{quote_plus(query_term)}?p={page_num}"
                 try:
-                    r = requests.get(url, headers=HEADERS, timeout=20)
+                    r = request_with_retry(
+                        session, "GET", url,
+                        label=f"MassMutual ({query_term})",
+                        timeout=20,
+                    )
                     r.raise_for_status()
                     soup = BeautifulSoup(r.text, "html.parser")
                     links = soup.select("#search-results-list a[data-job-id], a[href*='/job/']")
@@ -499,6 +622,7 @@ def fetch_massmutual():
                         })
                     if found == 0:
                         break
+                    time.sleep(0.6)
                 except Exception as e:
                     print(f"[WARN] MassMutual ({query_term}, p={page_num}): {e}")
                     break
@@ -506,10 +630,12 @@ def fetch_massmutual():
 
 
 def fetch_state_farm(page):
-    """State Farm (jobs.statefarm.com — Jibe API with Playwright fallback)."""
+    """State Farm (jobs.statefarm.com — Jibe API with 429 retry + Playwright fallback)."""
     jobs = []
     search_terms = KEYWORDS if KEYWORDS else [""]
     api_worked = False
+    session = requests.Session()
+    session.headers.update(HEADERS)
 
     for term in search_terms:
         for loc_filter in ("Texas", "Remote"):
@@ -517,7 +643,11 @@ def fetch_state_farm(page):
                 url = "https://jobs.statefarm.com/api/jobs"
                 params = {"keywords": term, "location": loc_filter, "page": page_num, "limit": 25}
                 try:
-                    r = requests.get(url, params=params, headers=HEADERS, timeout=20)
+                    r = request_with_retry(
+                        session, "GET", url,
+                        label=f"State Farm ({term}, {loc_filter})",
+                        params=params, timeout=20,
+                    )
                     if r.status_code != 200:
                         break
                     data = r.json()
@@ -546,6 +676,7 @@ def fetch_state_farm(page):
                         })
                     if len(items) < 25:
                         break
+                    time.sleep(0.6)
                 except Exception:
                     break
 
@@ -574,6 +705,7 @@ def fetch_state_farm(page):
                     "posted": "",
                     "url": full_url,
                 })
+            page.wait_for_timeout(800)
         except Exception as e:
             print(f"[WARN] State Farm ({term}): {e}")
     return jobs
@@ -619,6 +751,7 @@ def fetch_axa_xl(page):
                         "posted": "",
                         "url": full_url,
                     })
+                page.wait_for_timeout(800)
             except Exception as e:
                 if page_num == 1:
                     print(f"[WARN] AXA XL ({term}): {e}")
@@ -729,7 +862,7 @@ def write_excel_report(rows, updated_at):
 
     ws["A1"] = "Texas & Remote Job Tracker"
     ws["A1"].font = title_font
-    ws["A2"] = f"Last Updated: {updated_at} | Total Jobs: {len(rows)}"
+    ws["A2"] = f"Last Updated: {updated_at} | Total Jobs: {len(rows)} (Last {MAX_POSTING_AGE_DAYS} Days when date known)"
     ws["A2"].font = meta_font
 
     headers = [
@@ -917,7 +1050,7 @@ def write_html_report(rows, updated_at_iso, updated_at_display):
       <div>
         <h1>Texas &amp; Remote Job Tracker</h1>
         <div class="timestamps">
-          <div>Data Last Updated: <strong id="dataUpdated">Loading...</strong></div>
+          <div>Data Last Updated: <strong id="dataUpdated">Loading...</strong> (Last {MAX_POSTING_AGE_DAYS} days when posting date is known)</div>
           <div>Page Last Refreshed: <strong id="pageRefreshed">Loading...</strong> <span id="refreshStatus"></span></div>
         </div>
       </div>
@@ -1254,23 +1387,28 @@ def run_tracker():
         raw_jobs.extend(hanover_jobs)
         browser.close()
 
-    # Deduplicate, exclude tech roles, and keep ONLY Texas or US Remote roles
+    now_dt = datetime.now(timezone.utc)
+    now_iso = now_dt.isoformat()
+    now_display = now_dt.strftime("%Y-%m-%d %H:%M UTC")
+
+    # Deduplicate, exclude tech roles, keep ONLY Texas/US Remote, and enforce 60-day recency when date is known
     fetched = {}
+    skipped_old = 0
     for job in raw_jobs:
         if is_excluded_tech_role(job["title"]):
             continue
         if not is_texas_or_remote(job["title"], job.get("location", "")):
             continue
+        if not is_within_max_age(job.get("posted", ""), max_days=MAX_POSTING_AGE_DAYS, now_dt=now_dt):
+            skipped_old += 1
+            continue
         fetched[job["unique_key"]] = job
 
     company_counts = Counter(j["company"] for j in fetched.values())
+    print(f"[INFO] Filtered out {skipped_old} postings older than {MAX_POSTING_AGE_DAYS} days.")
     print(f"[INFO] Final tracked counts by company: {dict(sorted(company_counts.items()))}")
 
-    now_dt = datetime.now(timezone.utc)
-    now_iso = now_dt.isoformat()
-    now_display = now_dt.strftime("%Y-%m-%d %H:%M UTC")
     rows = []
-
     for key, job in fetched.items():
         if key not in seen:
             status = "NEW"
