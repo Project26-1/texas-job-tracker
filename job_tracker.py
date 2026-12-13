@@ -4,6 +4,7 @@ import json
 import os
 import re
 import smtplib
+from collections import Counter
 from datetime import datetime, timezone
 from email.message import EmailMessage
 from urllib.parse import quote_plus, urljoin
@@ -109,14 +110,8 @@ TARGET_CRITERIA = """
 """
 
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
     "Accept": "application/json, text/html",
-}
-
-WORKDAY_JSON_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-    "Accept": "application/json",
-    "Content-Type": "application/json",
 }
 
 # Tuple format: (Display Name, Base URL, Tenant, Site, Default Location Fallback, Pull All Roles)
@@ -200,17 +195,33 @@ def is_texas_or_remote(title, location):
 # --- FETCHERS ---
 def fetch_workday(company, base_url, tenant, site, default_location="", pull_all=False):
     url = f"{base_url}/wday/cxs/{tenant}/{site}/jobs"
+    portal_url = f"{base_url}/en-US/{site}"
     jobs = []
     search_terms = [""] if pull_all else (KEYWORDS if KEYWORDS else [""])
     max_results = MAX_DALLAS_RESULTS if pull_all else MAX_RESULTS_PER_QUERY
     page_size = 20
+
+    session = requests.Session()
+    session.headers.update({
+        "User-Agent": HEADERS["User-Agent"],
+        "Accept": "application/json",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Content-Type": "application/json",
+        "Origin": base_url,
+        "Referer": portal_url,
+    })
+    # Warm up session cookies (required by some Workday tenants like City of Dallas)
+    try:
+        session.get(portal_url, timeout=15)
+    except Exception:
+        pass
 
     for term in search_terms:
         offset = 0
         while offset < max_results:
             payload = {"appliedFacets": {}, "limit": page_size, "offset": offset, "searchText": term}
             try:
-                r = requests.post(url, json=payload, headers=WORKDAY_JSON_HEADERS, timeout=20)
+                r = session.post(url, json=payload, timeout=20)
                 r.raise_for_status()
                 data = r.json()
                 postings = data.get("jobPostings", [])
@@ -244,15 +255,20 @@ def fetch_workday(company, base_url, tenant, site, default_location="", pull_all
 
 
 def fetch_city_of_dallas_playwright(page):
-    """Playwright fallback for City of Dallas if the Workday JSON API returns 0 jobs."""
+    """Reliable Playwright fallback for City of Dallas using domcontentloaded (never hangs on networkidle)."""
     base = "https://dallascityhall.wd5.myworkdayjobs.com"
     url = f"{base}/en-US/CODCareers"
     jobs = []
+    seen_ids = set()
     try:
-        page.goto(url, wait_until="networkidle", timeout=30000)
-        page.wait_for_selector("a[data-automation-id='jobTitle']", timeout=12000)
-        for _ in range(10):  # Up to 10 pages (~200 jobs)
+        page.goto(url, wait_until="domcontentloaded", timeout=30000)
+        page.wait_for_selector("a[data-automation-id='jobTitle']", timeout=20000)
+        for _ in range(15):  # Up to 15 pages (~300 jobs)
+            page.wait_for_timeout(1200)
+            cards = page.locator("li.css-1q2dra3, li[class*='css-']").all()
             links = page.locator("a[data-automation-id='jobTitle']").all()
+            if not links:
+                break
             for link in links:
                 href = link.get_attribute("href") or ""
                 title = link.inner_text().strip()
@@ -260,19 +276,31 @@ def fetch_city_of_dallas_playwright(page):
                     continue
                 full_url = urljoin(base, href).split("?")[0]
                 job_id = full_url.rstrip("/").split("_")[-1] or full_url.rstrip("/").split("/")[-1]
+                if job_id in seen_ids:
+                    continue
+                seen_ids.add(job_id)
+                # Try to grab posted date and location text from parent card
+                posted = ""
+                loc = "Dallas, TX"
+                try:
+                    card_text = link.locator("xpath=ancestor::li[1]").inner_text()
+                    m_post = re.search(r"(Posted\s+[^\n]+)", card_text, re.I)
+                    if m_post:
+                        posted = m_post.group(1).strip()
+                except Exception:
+                    pass
                 jobs.append({
                     "unique_key": f"City of Dallas:{job_id}",
                     "company": "City of Dallas",
                     "title": title,
-                    "location": "Dallas, TX",
-                    "posted": "",
+                    "location": loc,
+                    "posted": posted,
                     "url": full_url,
                 })
-            next_btn = page.locator("button[aria-label='next']")
-            if next_btn.count() == 0 or next_btn.is_disabled():
+            next_btn = page.locator("button[aria-label='next'], button[data-uxi-element-id='next']")
+            if next_btn.count() == 0 or next_btn.first.is_disabled():
                 break
-            next_btn.click()
-            page.wait_for_timeout(1500)
+            next_btn.first.click()
     except Exception as e:
         print(f"[WARN] City of Dallas (Playwright fallback): {e}")
     return jobs
@@ -527,8 +555,8 @@ def fetch_state_farm(page):
     for term in search_terms:
         url = f"https://jobs.statefarm.com/main/jobs?keywords={quote_plus(term)}&location=Texas"
         try:
-            page.goto(url, wait_until="networkidle", timeout=30000)
-            page.wait_for_selector("a[href*='/main/jobs/']", timeout=8000)
+            page.goto(url, wait_until="domcontentloaded", timeout=30000)
+            page.wait_for_selector("a[href*='/main/jobs/']", timeout=12000)
             for link in page.locator("a[href*='/main/jobs/']").all():
                 href = link.get_attribute("href") or ""
                 title = link.inner_text().strip()
@@ -562,8 +590,8 @@ def fetch_axa_xl(page):
                 f"?keywords={quote_plus(term)}&brands=AXA%20XL&country=United%20States&page={page_num}"
             )
             try:
-                page.goto(url, wait_until="networkidle", timeout=30000)
-                page.wait_for_selector("a[href*='/jobs/']", timeout=8000)
+                page.goto(url, wait_until="domcontentloaded", timeout=30000)
+                page.wait_for_selector("a[href*='/jobs/']", timeout=10000)
                 links = page.locator("a[href*='/jobs/']").all()
                 if not links:
                     break
@@ -601,8 +629,8 @@ def fetch_axa_xl(page):
 def fetch_hanover(page):
     jobs = []
     try:
-        page.goto(HANOVER_DAYFORCE_URL, wait_until="networkidle", timeout=30000)
-        page.wait_for_selector("a[href*='/jobs/']", timeout=10000)
+        page.goto(HANOVER_DAYFORCE_URL, wait_until="domcontentloaded", timeout=30000)
+        page.wait_for_selector("a[href*='/jobs/']", timeout=12000)
         for link in page.locator("a[href*='/jobs/']").all():
             href = link.get_attribute("href") or ""
             title = link.inner_text().strip()
@@ -1184,26 +1212,46 @@ def run_tracker():
         site_jobs = fetch_workday(company, base_url, tenant, site, default_loc, pull_all=pull_all)
         if company == "City of Dallas":
             dallas_count = len(site_jobs)
+        print(f"[INFO] {company}: fetched {len(site_jobs)} raw jobs")
         raw_jobs.extend(site_jobs)
 
     for company, base_url, site_num in ORACLE_HCM_SITES:
-        raw_jobs.extend(fetch_oracle_hcm(company, base_url, site_num))
+        site_jobs = fetch_oracle_hcm(company, base_url, site_num)
+        print(f"[INFO] {company}: fetched {len(site_jobs)} raw jobs")
+        raw_jobs.extend(site_jobs)
 
     for company, base_url in ICIMS_SITES:
-        raw_jobs.extend(fetch_icims(company, base_url))
+        site_jobs = fetch_icims(company, base_url)
+        print(f"[INFO] {company}: fetched {len(site_jobs)} raw jobs")
+        raw_jobs.extend(site_jobs)
 
-    raw_jobs.extend(fetch_metlife())
-    raw_jobs.extend(fetch_massmutual())
+    metlife_jobs = fetch_metlife()
+    print(f"[INFO] MetLife: fetched {len(metlife_jobs)} raw jobs")
+    raw_jobs.extend(metlife_jobs)
+
+    mm_jobs = fetch_massmutual()
+    print(f"[INFO] MassMutual: fetched {len(mm_jobs)} raw jobs")
+    raw_jobs.extend(mm_jobs)
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         page = browser.new_page()
         if dallas_count == 0:
             print("[INFO] City of Dallas API returned 0 jobs; trying Playwright fallback...")
-            raw_jobs.extend(fetch_city_of_dallas_playwright(page))
-        raw_jobs.extend(fetch_state_farm(page))
-        raw_jobs.extend(fetch_axa_xl(page))
-        raw_jobs.extend(fetch_hanover(page))
+            dallas_pw_jobs = fetch_city_of_dallas_playwright(page)
+            print(f"[INFO] City of Dallas (Playwright): fetched {len(dallas_pw_jobs)} raw jobs")
+            raw_jobs.extend(dallas_pw_jobs)
+        sf_jobs = fetch_state_farm(page)
+        print(f"[INFO] State Farm: fetched {len(sf_jobs)} raw jobs")
+        raw_jobs.extend(sf_jobs)
+
+        axa_jobs = fetch_axa_xl(page)
+        print(f"[INFO] AXA XL: fetched {len(axa_jobs)} raw jobs")
+        raw_jobs.extend(axa_jobs)
+
+        hanover_jobs = fetch_hanover(page)
+        print(f"[INFO] The Hanover: fetched {len(hanover_jobs)} raw jobs")
+        raw_jobs.extend(hanover_jobs)
         browser.close()
 
     # Deduplicate, exclude tech roles, and keep ONLY Texas or US Remote roles
@@ -1214,6 +1262,9 @@ def run_tracker():
         if not is_texas_or_remote(job["title"], job.get("location", "")):
             continue
         fetched[job["unique_key"]] = job
+
+    company_counts = Counter(j["company"] for j in fetched.values())
+    print(f"[INFO] Final tracked counts by company: {dict(sorted(company_counts.items()))}")
 
     now_dt = datetime.now(timezone.utc)
     now_iso = now_dt.isoformat()
