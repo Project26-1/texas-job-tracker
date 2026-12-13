@@ -20,7 +20,8 @@ from pydantic import BaseModel, Field
 
 # --- CONFIGURATION ---
 KEYWORDS = ["claims", "operations", "director", "vice president", "avp", "manager"]
-MAX_RESULTS_PER_QUERY = 100  # Paginate up to 100 results per keyword per site
+MAX_RESULTS_PER_QUERY = 100   # Paginate up to 100 results per keyword per site
+MAX_DALLAS_RESULTS = 300      # Pull all open City of Dallas roles (up to 300)
 
 STATE_FILE = "seen_jobs.json"
 DATA_JSON_FILE = "jobs_data.json"
@@ -31,21 +32,21 @@ HTML_REPORT_FILE = "index.html"  # Serves automatically as the GitHub Pages home
 GEMINI_MODEL = "gemini-4-hydrogen"  # Or "gemini-3.5-flash-lite" for lower-cost high volume
 MIN_ALERT_SCORE = 4                 # Only alert on NEW jobs scoring 4 or 5
 
-# Fast pre-filter: skip obvious technology roles before calling Gemini
+# Fast pre-filter: skip obvious technology roles before calling Gemini (whole-word matched)
 EXCLUDED_TITLE_KEYWORDS = [
     "software", "developer", "engineer", "devops", "cloud", "cyber",
-    "infosec", "security", "architect", "data scientist", "machine learning",
+    "infosec", "cybersecurity", "architect", "data scientist", "machine learning",
     "database", "dba", "network", "infrastructure", "help desk",
     "desktop support", "systems admin", "scrum", "sre", "full stack",
-    "frontend", "backend", "information technology", "it ", " it", "qa ",
+    "frontend", "backend", "information technology", "it", "qa",
 ]
 
 LEADERSHIP_KEYWORDS = [
-    "chief ", "svp", "evp", "vp", "avp", "vice president", "assistant vice president",
+    "chief", "svp", "evp", "vp", "avp", "vice president", "assistant vice president",
     "senior director", "executive director", "managing director", "director",
     "head of", "general manager", "senior manager", "sr. manager", "sr manager",
     "leadership", "executive", "officer", "practice lead", "operations lead",
-    "deputy director",
+    "deputy director", "assistant director", "administrator", "superintendent",
 ]
 
 REMOTE_MARKERS = [
@@ -100,7 +101,7 @@ FOREIGN_MARKERS = [
 
 TARGET_CRITERIA = """
 - Location Priority: Must be located in TEXAS (especially Dallas/Fort Worth, Richardson, Plano, Irving, Austin, Houston, San Antonio) OR US REMOTE. Score non-Texas on-site roles or foreign-only roles as 1.
-- Leadership Priority: Score LEADERSHIP positions HIGH (4-5) — especially VP, SVP, AVP, Head of, Senior Director, Director, Deputy Director, Managing Director, Executive, and Senior Manager roles.
+- Leadership Priority: Score LEADERSHIP positions HIGH (4-5) — especially VP, SVP, AVP, Head of, Senior Director, Director, Deputy Director, Assistant Director, Managing Director, Executive, Administrator, and Senior Manager roles.
 - Compensation: Best-scoring roles (4-5) have a posted salary range ABOVE $170,000, OR if salary is NOT listed, have a leadership/seniority level that typically pays above $170,000.
 - Missing salary rule: NEVER exclude or penalize a job simply because salary is not listed. Score unlisted-salary roles based on leadership level and role fit.
 - Target focus: Claims Operations, Operations Leadership, Strategy, Execution, Financial Services / Insurance Operations, or Municipal Operations Leadership.
@@ -112,13 +113,19 @@ HEADERS = {
     "Accept": "application/json, text/html",
 }
 
-# Tuple format: (Display Name, Base URL, Tenant, Site, Default Location Fallback)
+WORKDAY_JSON_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+    "Accept": "application/json",
+    "Content-Type": "application/json",
+}
+
+# Tuple format: (Display Name, Base URL, Tenant, Site, Default Location Fallback, Pull All Roles)
 WORKDAY_SITES = [
-    ("Arch", "https://archgroup.wd1.myworkdayjobs.com", "archgroup", "Careers", ""),
-    ("The Hartford", "https://thehartford.wd5.myworkdayjobs.com", "thehartford", "Careers_External", ""),
-    ("Cigna", "https://cigna.wd5.myworkdayjobs.com", "cigna", "cignacareers", ""),
-    ("Sun Life", "https://sunlife.wd3.myworkdayjobs.com", "sunlife", "Experienced", ""),
-    ("City of Dallas", "https://dallascityhall.wd5.myworkdayjobs.com", "dallascityhall", "CODCareers", "Dallas, TX"),
+    ("Arch", "https://archgroup.wd1.myworkdayjobs.com", "archgroup", "Careers", "", False),
+    ("The Hartford", "https://thehartford.wd5.myworkdayjobs.com", "thehartford", "Careers_External", "", False),
+    ("Cigna", "https://cigna.wd5.myworkdayjobs.com", "cigna", "cignacareers", "", False),
+    ("Sun Life", "https://sunlife.wd3.myworkdayjobs.com", "sunlife", "Experienced", "", False),
+    ("City of Dallas", "https://dallascityhall.wd5.myworkdayjobs.com", "dallascityhall", "CODCareers", "Dallas, TX", True),
 ]
 
 # Tuple format: (Display Name, Base URL, Site Number)
@@ -137,12 +144,13 @@ HANOVER_DAYFORCE_URL = "https://jobs.dayforcehcm.com/en-US/hanover/CANDIDATEPORT
 
 # --- HELPERS ---
 def is_excluded_tech_role(title):
-    t = f" {title.lower()} "
-    return any(kw in t for kw in EXCLUDED_TITLE_KEYWORDS)
+    """Whole-word match so 'it' does not accidentally exclude 'Audit', 'Transit', 'Permit', or 'Unit'."""
+    t = (title or "").lower()
+    return any(re.search(rf"\b{re.escape(kw)}\b", t) for kw in EXCLUDED_TITLE_KEYWORDS)
 
 
 def is_leadership_role(title):
-    t = f" {title.lower()} "
+    t = (title or "").lower()
     return any(re.search(rf"\b{re.escape(kw.strip())}\b", t) for kw in LEADERSHIP_KEYWORDS)
 
 
@@ -171,7 +179,6 @@ def is_texas_location(text):
     t = (text or "").lower()
     if any(re.search(rf"\b{re.escape(m)}\b", t) for m in TEXAS_MARKERS):
         return True
-    # Match state abbreviation TX (e.g., ", TX", "(TX)", "TX - Dallas", "US-TX")
     if re.search(r"(?:,\s*|\(|\b|-)\btx\b(?:\b|\)|-)", t):
         return True
     return False
@@ -191,18 +198,19 @@ def is_texas_or_remote(title, location):
 
 
 # --- FETCHERS ---
-def fetch_workday(company, base_url, tenant, site, default_location=""):
+def fetch_workday(company, base_url, tenant, site, default_location="", pull_all=False):
     url = f"{base_url}/wday/cxs/{tenant}/{site}/jobs"
     jobs = []
-    search_terms = KEYWORDS if KEYWORDS else [""]
+    search_terms = [""] if pull_all else (KEYWORDS if KEYWORDS else [""])
+    max_results = MAX_DALLAS_RESULTS if pull_all else MAX_RESULTS_PER_QUERY
     page_size = 20
 
     for term in search_terms:
         offset = 0
-        while offset < MAX_RESULTS_PER_QUERY:
+        while offset < max_results:
             payload = {"appliedFacets": {}, "limit": page_size, "offset": offset, "searchText": term}
             try:
-                r = requests.post(url, json=payload, headers=HEADERS, timeout=20)
+                r = requests.post(url, json=payload, headers=WORKDAY_JSON_HEADERS, timeout=20)
                 r.raise_for_status()
                 data = r.json()
                 postings = data.get("jobPostings", [])
@@ -230,8 +238,43 @@ def fetch_workday(company, base_url, tenant, site, default_location=""):
                 if len(postings) < page_size or (total and offset >= total):
                     break
             except Exception as e:
-                print(f"[WARN] {company} ({term}, offset={offset}): {e}")
+                print(f"[WARN] {company} ({term or 'ALL'}, offset={offset}): {e}")
                 break
+    return jobs
+
+
+def fetch_city_of_dallas_playwright(page):
+    """Playwright fallback for City of Dallas if the Workday JSON API returns 0 jobs."""
+    base = "https://dallascityhall.wd5.myworkdayjobs.com"
+    url = f"{base}/en-US/CODCareers"
+    jobs = []
+    try:
+        page.goto(url, wait_until="networkidle", timeout=30000)
+        page.wait_for_selector("a[data-automation-id='jobTitle']", timeout=12000)
+        for _ in range(10):  # Up to 10 pages (~200 jobs)
+            links = page.locator("a[data-automation-id='jobTitle']").all()
+            for link in links:
+                href = link.get_attribute("href") or ""
+                title = link.inner_text().strip()
+                if not title or not href:
+                    continue
+                full_url = urljoin(base, href).split("?")[0]
+                job_id = full_url.rstrip("/").split("_")[-1] or full_url.rstrip("/").split("/")[-1]
+                jobs.append({
+                    "unique_key": f"City of Dallas:{job_id}",
+                    "company": "City of Dallas",
+                    "title": title,
+                    "location": "Dallas, TX",
+                    "posted": "",
+                    "url": full_url,
+                })
+            next_btn = page.locator("button[aria-label='next']")
+            if next_btn.count() == 0 or next_btn.is_disabled():
+                break
+            next_btn.click()
+            page.wait_for_timeout(1500)
+    except Exception as e:
+        print(f"[WARN] City of Dallas (Playwright fallback): {e}")
     return jobs
 
 
@@ -239,7 +282,6 @@ def fetch_oracle_hcm(company, base_url, site_number):
     """Reusable fetcher for Oracle Cloud HCM (Chubb & Chase/JPMC)."""
     url = f"{base_url}/hcmRestApi/resources/latest/recruitingCEJobRequisitions"
     jobs = []
-    # Query with keyword + Texas/Remote qualifiers so large boards like Chase return TX & Remote roles
     queries = []
     for kw in (KEYWORDS if KEYWORDS else [""]):
         queries.append(f"{kw} Texas".strip())
@@ -441,7 +483,6 @@ def fetch_state_farm(page):
     search_terms = KEYWORDS if KEYWORDS else [""]
     api_worked = False
 
-    # Try fast Jibe JSON API first
     for term in search_terms:
         for loc_filter in ("Texas", "Remote"):
             for page_num in range(1, 4):
@@ -483,7 +524,6 @@ def fetch_state_farm(page):
     if api_worked and jobs:
         return jobs
 
-    # Playwright fallback if JSON API is blocked or changed
     for term in search_terms:
         url = f"https://jobs.statefarm.com/main/jobs?keywords={quote_plus(term)}&location=Texas"
         try:
@@ -647,7 +687,6 @@ def write_excel_report(rows, updated_at):
     ws = wb.active
     ws.title = "Texas & Remote Jobs"
 
-    # Styling palette (slate navy header, soft green NEW badge, subtle zebra rows)
     header_fill = PatternFill(start_color="1E293B", end_color="1E293B", fill_type="solid")
     header_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
     zebra_fill = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
@@ -660,7 +699,6 @@ def write_excel_report(rows, updated_at):
     meta_font = Font(name="Calibri", size=10, italic=True, color="475569")
     thin_border = Border(bottom=Side(style="thin", color="E2E8F0"))
 
-    # Title banner rows
     ws["A1"] = "Texas & Remote Job Tracker"
     ws["A1"].font = title_font
     ws["A2"] = f"Last Updated: {updated_at} | Total Jobs: {len(rows)}"
@@ -721,7 +759,6 @@ def write_excel_report(rows, updated_at):
                 cell.font = body_font
                 cell.alignment = Alignment(vertical="center", wrap_text=(col_idx in (6, 7)))
 
-    # Set clean column widths, freeze header, and turn on AutoFilter
     col_widths = [11, 9, 13, 18, 42, 28, 46, 16, 20, 36]
     for col_idx, width in enumerate(col_widths, start=1):
         ws.column_dimensions[get_column_letter(col_idx)].width = width
@@ -734,7 +771,6 @@ def write_excel_report(rows, updated_at):
 
 # --- INTERACTIVE AUTO-REFRESHING HTML REPORT ---
 def write_html_report(rows, updated_at_iso, updated_at_display):
-    # Enrich rows with leadership flag for client-side filtering & sorting
     export_rows = []
     for r in rows:
         export_rows.append({
@@ -1046,7 +1082,6 @@ def write_html_report(rows, updated_at_iso, updated_at_display):
       link.click();
     }}
 
-    // Bind events
     document.querySelectorAll("th[data-key]").forEach(th => {{
       th.addEventListener("click", () => {{
         const key = th.dataset.key;
@@ -1067,7 +1102,6 @@ def write_html_report(rows, updated_at_iso, updated_at_display):
     document.getElementById("refreshBtn").addEventListener("click", () => refreshData(true));
     document.getElementById("exportCsvBtn").addEventListener("click", exportFilteredCsv);
 
-    // Initial render + automatic live refresh every 15 minutes
     document.getElementById("dataUpdated").textContent = formatLocalTime(INITIAL_DATA.updated_at_iso) || INITIAL_DATA.updated_at_display;
     document.getElementById("pageRefreshed").textContent = formatLocalTime(new Date());
     populateCompanies();
@@ -1145,8 +1179,12 @@ def run_tracker():
             seen = json.load(f)
 
     raw_jobs = []
-    for company, base_url, tenant, site, default_loc in WORKDAY_SITES:
-        raw_jobs.extend(fetch_workday(company, base_url, tenant, site, default_loc))
+    dallas_count = 0
+    for company, base_url, tenant, site, default_loc, pull_all in WORKDAY_SITES:
+        site_jobs = fetch_workday(company, base_url, tenant, site, default_loc, pull_all=pull_all)
+        if company == "City of Dallas":
+            dallas_count = len(site_jobs)
+        raw_jobs.extend(site_jobs)
 
     for company, base_url, site_num in ORACLE_HCM_SITES:
         raw_jobs.extend(fetch_oracle_hcm(company, base_url, site_num))
@@ -1160,6 +1198,9 @@ def run_tracker():
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         page = browser.new_page()
+        if dallas_count == 0:
+            print("[INFO] City of Dallas API returned 0 jobs; trying Playwright fallback...")
+            raw_jobs.extend(fetch_city_of_dallas_playwright(page))
         raw_jobs.extend(fetch_state_farm(page))
         raw_jobs.extend(fetch_axa_xl(page))
         raw_jobs.extend(fetch_hanover(page))
@@ -1203,7 +1244,6 @@ def run_tracker():
         r.setdefault("ai_score", "")
         r.setdefault("ai_reason", "")
 
-    # Default sort: NEW first, highest AI score, leadership roles, company
     rows.sort(
         key=lambda x: (
             0 if x["status"] == "NEW" else 1,
