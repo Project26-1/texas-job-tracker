@@ -109,9 +109,15 @@ TARGET_CRITERIA = """
 - STRICT EXCLUSION: Score ALL technology, IT, software engineering, data engineering, cybersecurity, or technical systems roles as 1.
 """
 
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+)
+
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-    "Accept": "application/json, text/html",
+    "User-Agent": USER_AGENT,
+    "Accept": "application/json, text/html, */*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
 }
 
 # Tuple format: (Display Name, Base URL, Tenant, Site, Default Location Fallback, Pull All Roles)
@@ -134,7 +140,8 @@ ICIMS_SITES = [
     ("Berkley", "https://careers-berkley.icims.com"),
 ]
 
-HANOVER_DAYFORCE_URL = "https://jobs.dayforcehcm.com/en-US/hanover/CANDIDATEPORTAL"
+# Corrected Dayforce tenant URL for The Hanover Insurance Group (thg / ALLCAREERS)
+HANOVER_DAYFORCE_URL = "https://jobs.dayforcehcm.com/en-US/thg/ALLCAREERS"
 
 
 # --- ENCRYPTION & PRIVACY HELPERS ---
@@ -304,7 +311,7 @@ def is_within_max_age(posted_str, max_days=MAX_POSTING_AGE_DAYS, now_dt=None):
         except ValueError:
             pass
 
-    for fmt in ("%m/%d/%Y", "%m-%d-%Y", "%b %d, %Y", "%B %d, %Y", "%d %b %Y", "%d %B %Y"):
+    for fmt in ("%m/%d/%Y", "%m-%d-%Y", "%b %d, %Y", "%B %d, %Y", "%d %b %Y", "%d %B %Y", "%d-%b-%Y"):
         try:
             dt = datetime.strptime(cleaned, fmt).replace(tzinfo=timezone.utc)
             return (now - dt) <= timedelta(days=max_days)
@@ -325,7 +332,7 @@ def fetch_workday(company, base_url, tenant, site, default_location="", pull_all
 
     session = requests.Session()
     session.headers.update({
-        "User-Agent": HEADERS["User-Agent"],
+        "User-Agent": USER_AGENT,
         "Accept": "application/json",
         "Accept-Language": "en-US,en;q=0.9",
         "Content-Type": "application/json",
@@ -382,23 +389,25 @@ def fetch_workday(company, base_url, tenant, site, default_location="", pull_all
 
 
 def fetch_city_of_dallas_playwright(page):
-    """Reliable Playwright fallback for City of Dallas using domcontentloaded."""
+    """Playwright fallback for City of Dallas using realistic browser context + broad selectors."""
     base = "https://dallascityhall.wd5.myworkdayjobs.com"
-    url = f"{base}/en-US/CODCareers"
+    url = f"{base}/CODCareers"
     jobs = []
     seen_ids = set()
     try:
-        page.goto(url, wait_until="domcontentloaded", timeout=30000)
-        page.wait_for_selector("a[data-automation-id='jobTitle']", timeout=20000)
+        page.goto(url, wait_until="domcontentloaded", timeout=40000)
+        page.wait_for_selector("a[data-automation-id='jobTitle'], a[href*='/job/']", timeout=25000)
         for _ in range(15):
-            page.wait_for_timeout(1500)
+            page.wait_for_timeout(2000)
             links = page.locator("a[data-automation-id='jobTitle']").all()
+            if not links:
+                links = page.locator("a[href*='/job/']").all()
             if not links:
                 break
             for link in links:
                 href = link.get_attribute("href") or ""
                 title = link.inner_text().strip()
-                if not title or not href:
+                if not title or not href or "/job/" not in href:
                     continue
                 full_url = urljoin(base, href).split("?")[0]
                 job_id = full_url.rstrip("/").split("_")[-1] or full_url.rstrip("/").split("/")[-1]
@@ -494,6 +503,7 @@ def fetch_oracle_hcm(company, base_url, site_number):
 
 
 def fetch_icims(company, base_url):
+    """Fast HTTP fetcher for iCIMS; returns [] if WAF/405 blocks it so Playwright fallback takes over."""
     jobs = []
     search_terms = KEYWORDS if KEYWORDS else [""]
     session = requests.Session()
@@ -510,17 +520,23 @@ def fetch_icims(company, base_url):
                         label=f"{company} ({query_term})",
                         timeout=20,
                     )
+                    if r.status_code in (403, 405):
+                        print(f"[INFO] {company} HTTP blocked ({r.status_code}); will use Playwright fallback.")
+                        return []
                     r.raise_for_status()
                     soup = BeautifulSoup(r.text, "html.parser")
-                    links = soup.select("a.iCIMS_Anchor")
+                    links = soup.select("a.iCIMS_Anchor, a[href*='/jobs/']")
                     found = 0
                     for link in links:
                         href = link.get("href", "")
                         title = link.get_text(" ", strip=True)
-                        if "/jobs/" not in href or not title:
+                        if "/jobs/" not in href or "/jobs/search" in href or not title:
+                            continue
+                        m_id = re.search(r"/jobs/(\d+)", href)
+                        if not m_id:
                             continue
                         found += 1
-                        job_id = href.split("/jobs/")[1].split("/")[0]
+                        job_id = m_id.group(1)
                         row_el = link.find_parent("div", class_=re.compile("row|iCIMS_JobsTable")) or link.parent
                         row_text = row_el.get_text(" ", strip=True) if row_el else ""
                         if is_texas_location(row_text) and is_remote_location(row_text):
@@ -537,7 +553,7 @@ def fetch_icims(company, base_url):
                             "title": title,
                             "location": loc,
                             "posted": "",
-                            "url": href.split("?")[0],
+                            "url": urljoin(base_url, href).split("?")[0],
                         })
                     if found == 0:
                         break
@@ -548,57 +564,171 @@ def fetch_icims(company, base_url):
     return jobs
 
 
-def fetch_metlife():
+def fetch_icims_playwright(page, company, base_url):
+    """Playwright fallback for iCIMS portals (Crum & Forster, Berkley) that block plain HTTP with 405/WAF."""
+    jobs = []
+    seen_ids = set()
+    queries = ["Texas", "Remote"] + [f"{kw} Texas" for kw in KEYWORDS[:3]]
+
+    for q in queries:
+        url = f"{base_url}/jobs/search?ss=1&searchKeyword={quote_plus(q)}"
+        try:
+            page.goto(url, wait_until="domcontentloaded", timeout=35000)
+            page.wait_for_timeout(3000)
+
+            # iCIMS often renders job listings inside an iframe named icims_content_iframe
+            target_frame = page
+            for frame in page.frames:
+                if "icims" in (frame.name or "").lower() or "in_iframe=1" in (frame.url or ""):
+                    target_frame = frame
+                    break
+
+            links = target_frame.locator("a.iCIMS_Anchor, a[href*='/jobs/']").all()
+            for link in links:
+                href = link.get_attribute("href") or ""
+                title = link.inner_text().strip()
+                if not title or "/jobs/" not in href or "/jobs/search" in href:
+                    continue
+                m_id = re.search(r"/jobs/(\d+)", href)
+                if not m_id:
+                    continue
+                job_id = m_id.group(1)
+                if job_id in seen_ids:
+                    continue
+                seen_ids.add(job_id)
+
+                row_text = ""
+                try:
+                    row_text = link.locator("xpath=ancestor::div[contains(@class,'row')][1]").inner_text()
+                except Exception:
+                    try:
+                        row_text = link.locator("xpath=..").inner_text()
+                    except Exception:
+                        pass
+
+                if is_texas_location(row_text) and is_remote_location(row_text):
+                    loc = "Texas / Remote"
+                elif is_texas_location(row_text) or "texas" in q.lower():
+                    loc = "Texas (See posting)"
+                elif is_remote_location(row_text) or "remote" in q.lower():
+                    loc = "Remote (See posting)"
+                else:
+                    loc = "See posting"
+
+                jobs.append({
+                    "unique_key": f"{company}:{job_id}",
+                    "company": company,
+                    "title": title,
+                    "location": loc,
+                    "posted": "",
+                    "url": urljoin(base_url, href).split("?")[0],
+                })
+        except Exception as e:
+            print(f"[WARN] {company} Playwright ({q}): {e}")
+    return jobs
+
+
+def fetch_metlife(page):
+    """MetLife (metlifecareers.com) — uses US filter (12310=[116627]) via HTTP with Playwright fallback."""
     base = "https://www.metlifecareers.com"
     jobs = []
-    search_terms = KEYWORDS if KEYWORDS else [""]
+    seen_ids = set()
     skip_labels = {"apply", "apply now", "view details", "save", "share"}
     session = requests.Session()
     session.headers.update(HEADERS)
 
-    for term in search_terms:
-        for geo in ("Texas", "Remote"):
-            query_term = f"{term} {geo}".strip()
-            url = (
-                f"{base}/en_US/ml/SearchJobs/{quote_plus(query_term)}"
-                f"?jobRecordsPerPage={MAX_RESULTS_PER_QUERY}&listFilterMode=1"
-            )
+    # 1. Try paginated US job search via HTTP (12310=[116627] is MetLife's United States filter)
+    for offset in (0, 25, 50, 75):
+        url = (
+            f"{base}/en_US/ml/SearchJobs/"
+            f"?12310=%5B116627%5D&12310_format=9873&listFilterMode=1"
+            f"&jobRecordsPerPage=25&jobOffset={offset}"
+        )
+        try:
+            r = request_with_retry(session, "GET", url, label=f"MetLife (offset={offset})", timeout=20)
+            if r.status_code != 200:
+                break
+            soup = BeautifulSoup(r.text, "html.parser")
+            links = soup.select("a[href*='/JobDetail/']")
+            if not links:
+                break
+            for link in links:
+                href = urljoin(base, link.get("href", ""))
+                title = link.get_text(" ", strip=True)
+                if not title or title.lower() in skip_labels:
+                    continue
+                match = re.search(r"/(\d+)(?:\?|$)", href)
+                job_id = match.group(1) if match else href
+                if job_id in seen_ids:
+                    continue
+                seen_ids.add(job_id)
+                card = link.find_parent("article") or link.parent
+                card_text = card.get_text(" ", strip=True) if card else ""
+                m_date = re.search(r"(\d{2}-[A-Za-z]{3}-\d{4})", card_text)
+                posted = m_date.group(1) if m_date else ""
+                if is_texas_location(card_text) and is_remote_location(card_text):
+                    loc = "Texas / Remote"
+                elif is_texas_location(card_text):
+                    loc = "Texas (See posting)"
+                elif is_remote_location(card_text):
+                    loc = "Remote (See posting)"
+                else:
+                    loc = card_text[:80] if card_text else "United States (Other)"
+                jobs.append({
+                    "unique_key": f"MetLife:{job_id}",
+                    "company": "MetLife",
+                    "title": title,
+                    "location": loc,
+                    "posted": posted,
+                    "url": href.split("?")[0],
+                })
+            time.sleep(0.8)
+        except Exception as e:
+            print(f"[WARN] MetLife HTTP (offset={offset}): {e}")
+            break
+
+    if jobs:
+        return jobs
+
+    # 2. Playwright fallback if HTTP returned 0
+    try:
+        url = (
+            f"{base}/en_US/ml/SearchJobs/"
+            f"?12310=%5B116627%5D&12310_format=9873&listFilterMode=1&jobRecordsPerPage=25"
+        )
+        page.goto(url, wait_until="domcontentloaded", timeout=35000)
+        page.wait_for_selector("a[href*='/JobDetail/']", timeout=15000)
+        for link in page.locator("a[href*='/JobDetail/']").all():
+            href = urljoin(base, link.get_attribute("href") or "")
+            title = link.inner_text().strip()
+            if not title or title.lower() in skip_labels:
+                continue
+            match = re.search(r"/(\d+)(?:\?|$)", href)
+            job_id = match.group(1) if match else href
+            if job_id in seen_ids:
+                continue
+            seen_ids.add(job_id)
+            card_text = ""
             try:
-                r = request_with_retry(
-                    session, "GET", url,
-                    label=f"MetLife ({query_term})",
-                    timeout=20,
+                card_text = link.locator("xpath=ancestor::article[1]").inner_text()
+            except Exception:
+                pass
+            loc = "Texas / Remote" if (is_texas_location(card_text) and is_remote_location(card_text)) else (
+                "Texas (See posting)" if is_texas_location(card_text) else (
+                    "Remote (See posting)" if is_remote_location(card_text) else "United States (Other)"
                 )
-                r.raise_for_status()
-                soup = BeautifulSoup(r.text, "html.parser")
-                for link in soup.select("a[href*='/JobDetail/']"):
-                    href = urljoin(base, link.get("href", ""))
-                    title = link.get_text(" ", strip=True)
-                    if not title or title.lower() in skip_labels:
-                        continue
-                    match = re.search(r"/(\d+)(?:\?|$)", href)
-                    job_id = match.group(1) if match else href
-                    card = link.find_parent("article") or link.parent
-                    card_text = card.get_text(" ", strip=True) if card else ""
-                    if is_texas_location(card_text) and is_remote_location(card_text):
-                        loc = "Texas / Remote"
-                    elif is_texas_location(card_text):
-                        loc = "Texas (See posting)"
-                    elif is_remote_location(card_text):
-                        loc = "Remote (See posting)"
-                    else:
-                        loc = "See posting"
-                    jobs.append({
-                        "unique_key": f"MetLife:{job_id}",
-                        "company": "MetLife",
-                        "title": title,
-                        "location": loc,
-                        "posted": "",
-                        "url": href.split("?")[0],
-                    })
-                time.sleep(0.6)
-            except Exception as e:
-                print(f"[WARN] MetLife ({query_term}): {e}")
+            )
+            jobs.append({
+                "unique_key": f"MetLife:{job_id}",
+                "company": "MetLife",
+                "title": title,
+                "location": loc,
+                "posted": "",
+                "url": href.split("?")[0],
+            })
+    except Exception as e:
+        print(f"[WARN] MetLife Playwright fallback: {e}")
+
     return jobs
 
 
@@ -789,21 +919,34 @@ def fetch_axa_xl(page):
 
 
 def fetch_hanover(page):
+    """The Hanover Insurance Group (corrected Dayforce URL: /en-US/thg/ALLCAREERS)."""
     jobs = []
+    seen_ids = set()
     try:
-        page.goto(HANOVER_DAYFORCE_URL, wait_until="domcontentloaded", timeout=30000)
-        page.wait_for_selector("a[href*='/jobs/']", timeout=12000)
+        page.goto(HANOVER_DAYFORCE_URL, wait_until="domcontentloaded", timeout=35000)
+        page.wait_for_selector("a[href*='/jobs/']", timeout=15000)
+        page.wait_for_timeout(2000)
         for link in page.locator("a[href*='/jobs/']").all():
             href = link.get_attribute("href") or ""
             title = link.inner_text().strip()
-            if not title:
-                continue
-            if KEYWORDS and not any(k.lower() in title.lower() for k in KEYWORDS):
+            if not title or "/jobs/" not in href:
                 continue
             full_url = urljoin(HANOVER_DAYFORCE_URL, href).split("?")[0]
             job_id = full_url.rstrip("/").split("/")[-1]
-            card_text = link.locator("xpath=..").inner_text()
-            if is_texas_location(card_text):
+            if job_id in seen_ids:
+                continue
+            seen_ids.add(job_id)
+            card_text = ""
+            try:
+                card_text = link.locator("xpath=ancestor::li[1]").inner_text()
+            except Exception:
+                try:
+                    card_text = link.locator("xpath=..").inner_text()
+                except Exception:
+                    pass
+            if is_texas_location(card_text) and is_remote_location(card_text):
+                loc = "Texas / Remote"
+            elif is_texas_location(card_text):
                 loc = "Texas (See posting)"
             elif is_remote_location(card_text):
                 loc = "Remote (See posting)"
@@ -928,8 +1071,6 @@ def write_encrypted_html_report(rows, updated_at_iso, updated_at_display, passwo
       margin: 0; padding: 20px; background: var(--bg); color: var(--text);
     }}
     .hidden {{ display: none !important; }}
-
-    /* Lock Screen */
     .lock-wrap {{
       min-height: 85vh; display: flex; align-items: center; justify-content: center;
     }}
@@ -954,8 +1095,6 @@ def write_encrypted_html_report(rows, updated_at_iso, updated_at_display, passwo
     .lock-error {{
       color: var(--danger); font-size: 13px; margin-top: 10px; min-height: 18px;
     }}
-
-    /* Dashboard */
     .container {{ max-width: 1440px; margin: 0 auto; }}
     .top-bar {{
       display: flex; flex-wrap: wrap; justify-content: space-between;
@@ -1020,7 +1159,6 @@ def write_encrypted_html_report(rows, updated_at_iso, updated_at_display, passwo
   </style>
 </head>
 <body>
-  <!-- Password Lock Screen -->
   <div id="lockScreen" class="lock-wrap">
     <form id="unlockForm" class="lock-card">
       <h1>&#128274; Texas &amp; Remote Job Tracker</h1>
@@ -1032,7 +1170,6 @@ def write_encrypted_html_report(rows, updated_at_iso, updated_at_display, passwo
     </form>
   </div>
 
-  <!-- Main Dashboard (Hidden until decrypted) -->
   <div id="dashboard" class="container hidden">
     <div class="top-bar">
       <div>
@@ -1247,9 +1384,7 @@ def write_encrypted_html_report(rows, updated_at_iso, updated_at_display, passwo
       try {{
         const resp = await fetch("{ENCRYPTED_DATA_FILE}?t=" + Date.now(), {{ cache: "no-store" }});
         if (resp.ok) envelope = await resp.json();
-      }} catch (e) {{
-        // Fallback to embedded encrypted envelope when opened locally
-      }}
+      }} catch (e) {{}}
       return await decryptEnvelope(envelope, password);
     }}
 
@@ -1305,16 +1440,8 @@ def write_encrypted_html_report(rows, updated_at_iso, updated_at_display, passwo
 
       list.forEach(j => {{
         rows.push([
-          j.status,
-          j.ai_score || "",
-          j.leadership ? "Yes" : "",
-          j.company,
-          j.title,
-          j.location,
-          j.ai_reason,
-          j.posted,
-          j.first_seen,
-          j.url
+          j.status, j.ai_score || "", j.leadership ? "Yes" : "",
+          j.company, j.title, j.location, j.ai_reason, j.posted, j.first_seen, j.url
         ]);
       }});
 
@@ -1476,7 +1603,6 @@ def run_tracker():
             "Settings -> Secrets and variables -> Actions so job data is never published unencrypted."
         )
 
-    # Load and migrate seen_jobs.json so only opaque SHA-256 hashes are stored (zero job titles leaked)
     raw_seen = {}
     if os.path.exists(STATE_FILE):
         with open(STATE_FILE, "r", encoding="utf-8") as f:
@@ -1502,14 +1628,14 @@ def run_tracker():
         print(f"[INFO] {company}: fetched {len(site_jobs)} raw jobs")
         raw_jobs.extend(site_jobs)
 
+    icims_missing = []
     for company, base_url in ICIMS_SITES:
         site_jobs = fetch_icims(company, base_url)
-        print(f"[INFO] {company}: fetched {len(site_jobs)} raw jobs")
-        raw_jobs.extend(site_jobs)
-
-    metlife_jobs = fetch_metlife()
-    print(f"[INFO] MetLife: fetched {len(metlife_jobs)} raw jobs")
-    raw_jobs.extend(metlife_jobs)
+        print(f"[INFO] {company} (HTTP): fetched {len(site_jobs)} raw jobs")
+        if site_jobs:
+            raw_jobs.extend(site_jobs)
+        else:
+            icims_missing.append((company, base_url))
 
     mm_jobs = fetch_massmutual()
     print(f"[INFO] MassMutual: fetched {len(mm_jobs)} raw jobs")
@@ -1517,12 +1643,29 @@ def run_tracker():
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
-        page = browser.new_page()
+        context = browser.new_context(
+            user_agent=USER_AGENT,
+            viewport={"width": 1280, "height": 800},
+            locale="en-US",
+        )
+        page = context.new_page()
+
         if dallas_count == 0:
             print("[INFO] City of Dallas API returned 0 jobs; trying Playwright fallback...")
             dallas_pw_jobs = fetch_city_of_dallas_playwright(page)
             print(f"[INFO] City of Dallas (Playwright): fetched {len(dallas_pw_jobs)} raw jobs")
             raw_jobs.extend(dallas_pw_jobs)
+
+        for company, base_url in icims_missing:
+            print(f"[INFO] {company} HTTP returned 0; trying Playwright fallback...")
+            icims_pw_jobs = fetch_icims_playwright(page, company, base_url)
+            print(f"[INFO] {company} (Playwright): fetched {len(icims_pw_jobs)} raw jobs")
+            raw_jobs.extend(icims_pw_jobs)
+
+        metlife_jobs = fetch_metlife(page)
+        print(f"[INFO] MetLife: fetched {len(metlife_jobs)} raw jobs")
+        raw_jobs.extend(metlife_jobs)
+
         sf_jobs = fetch_state_farm(page)
         print(f"[INFO] State Farm: fetched {len(sf_jobs)} raw jobs")
         raw_jobs.extend(sf_jobs)
@@ -1534,6 +1677,7 @@ def run_tracker():
         hanover_jobs = fetch_hanover(page)
         print(f"[INFO] The Hanover: fetched {len(hanover_jobs)} raw jobs")
         raw_jobs.extend(hanover_jobs)
+
         browser.close()
 
     now_dt = datetime.now(timezone.utc)
