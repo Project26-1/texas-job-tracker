@@ -34,13 +34,14 @@ PBKDF2_ITERATIONS = 250_000
 GEMINI_MODEL = "gemini-4-hydrogen"  # Or "gemini-3.5-flash-lite" for lower-cost high volume
 MIN_ALERT_SCORE = 4                 # Only alert on NEW jobs scoring 4 or 5
 
-# Fast pre-filter: skip obvious technology roles before calling Gemini (whole-word matched)
+# Fast pre-filter: skip technology, mechanic, attorney, and medical director roles before calling Gemini (whole-word matched)
 EXCLUDED_TITLE_KEYWORDS = [
     "software", "developer", "engineer", "devops", "cloud", "cyber",
     "infosec", "cybersecurity", "architect", "data scientist", "machine learning",
     "database", "dba", "network", "infrastructure", "help desk",
     "desktop support", "systems admin", "scrum", "sre", "full stack",
     "frontend", "backend", "information technology", "it", "qa",
+    "mechanic", "attorney", "medical director",
 ]
 
 LEADERSHIP_KEYWORDS = [
@@ -107,7 +108,7 @@ TARGET_CRITERIA = """
 - Compensation: Best-scoring roles (4-5) have a posted salary range ABOVE $170,000, OR if salary is NOT listed, have a leadership/seniority level that typically pays above $170,000.
 - Missing salary rule: NEVER exclude or penalize a job simply because salary is not listed. Score unlisted-salary roles based on leadership level and role fit.
 - Target focus: Claims Operations, Operations Leadership, Strategy, Execution, Financial Services / Insurance Operations, or Municipal Operations Leadership.
-- STRICT EXCLUSION: Score ALL technology, IT, software engineering, data engineering, cybersecurity, or technical systems roles as 1.
+- STRICT EXCLUSION: Score ALL technology, IT, software engineering, data engineering, cybersecurity, technical systems, mechanic, attorney, or medical director roles as 1.
 """
 
 USER_AGENT = (
@@ -382,7 +383,7 @@ def fetch_workday(company, base_url, tenant, site, default_location="", pull_all
                 offset += page_size
                 if len(postings) < page_size or (total and offset >= total):
                     break
-                time.sleep(2.0 if pull_all else 0.8)
+                time.sleep(3.0 if pull_all else 0.8)
             except Exception as e:
                 print(f"[WARN] {company} ({term or 'ALL'}, offset={offset}): {e}")
                 break
@@ -1655,8 +1656,8 @@ def run_tracker():
         )
         page = context.new_page()
 
-        if dallas_count == 0:
-            print("[INFO] City of Dallas API returned 0 jobs; trying Playwright fallback...")
+        if dallas_count < 50:
+            print(f"[INFO] City of Dallas API returned only {dallas_count} jobs (likely rate-limited on page 2+); running Playwright fallback...")
             dallas_pw_jobs = fetch_city_of_dallas_playwright(page)
             print(f"[INFO] City of Dallas (Playwright): fetched {len(dallas_pw_jobs)} raw jobs")
             raw_jobs.extend(dallas_pw_jobs)
