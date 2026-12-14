@@ -1,5 +1,5 @@
-import csv
-import html
+import base64
+import hashlib
 import json
 import os
 import re
@@ -10,11 +10,9 @@ from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from urllib.parse import quote_plus, urljoin
 
-import openpyxl
-from openpyxl.styles import Alignment, Font, PatternFill, Border, Side
-from openpyxl.utils import get_column_letter
 import requests
 from bs4 import BeautifulSoup
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from google import genai
 from google.genai import types
 from playwright.sync_api import sync_playwright
@@ -27,10 +25,10 @@ MAX_DALLAS_RESULTS = 300      # Pull all open City of Dallas roles (up to 300)
 MAX_POSTING_AGE_DAYS = 60     # Exclude postings older than 60 days when posting date is known
 
 STATE_FILE = "seen_jobs.json"
-DATA_JSON_FILE = "jobs_data.json"
-REPORT_CSV_FILE = "texas_jobs_report.csv"
-REPORT_XLSX_FILE = "texas_jobs_report.xlsx"
+ENCRYPTED_DATA_FILE = "jobs_data.enc.json"
 HTML_REPORT_FILE = "index.html"  # Serves automatically as the GitHub Pages homepage
+
+PBKDF2_ITERATIONS = 250_000
 
 GEMINI_MODEL = "gemini-4-hydrogen"  # Or "gemini-3.5-flash-lite" for lower-cost high volume
 MIN_ALERT_SCORE = 4                 # Only alert on NEW jobs scoring 4 or 5
@@ -139,6 +137,43 @@ ICIMS_SITES = [
 HANOVER_DAYFORCE_URL = "https://jobs.dayforcehcm.com/en-US/hanover/CANDIDATEPORTAL"
 
 
+# --- ENCRYPTION & PRIVACY HELPERS ---
+def hash_job_key(unique_key):
+    """Stores only opaque SHA-256 hashes in seen_jobs.json so public repo leaks zero job titles."""
+    return hashlib.sha256(unique_key.encode("utf-8")).hexdigest()
+
+
+def encrypt_payload(payload_dict, password):
+    """Encrypts a JSON-serializable dict with PBKDF2-HMAC-SHA256 + AES-256-GCM (Web Crypto compatible)."""
+    plaintext = json.dumps(payload_dict, separators=(",", ":")).encode("utf-8")
+    salt = os.urandom(16)
+    iv = os.urandom(12)
+    key = hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), salt, PBKDF2_ITERATIONS, dklen=32
+    )
+    ciphertext = AESGCM(key).encrypt(iv, plaintext, None)
+    return {
+        "v": 1,
+        "alg": "AES-256-GCM",
+        "kdf": "PBKDF2-SHA256",
+        "iter": PBKDF2_ITERATIONS,
+        "salt": base64.b64encode(salt).decode("ascii"),
+        "iv": base64.b64encode(iv).decode("ascii"),
+        "ct": base64.b64encode(ciphertext).decode("ascii"),
+    }
+
+
+def decrypt_payload(envelope, password):
+    """Helper for testing/verification: decrypts an envelope produced by encrypt_payload()."""
+    salt = base64.b64decode(envelope["salt"])
+    iv = base64.b64decode(envelope["iv"])
+    ct = base64.b64decode(envelope["ct"])
+    iterations = int(envelope["iter"])
+    key = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iterations, dklen=32)
+    plaintext = AESGCM(key).decrypt(iv, ct, None)
+    return json.loads(plaintext.decode("utf-8"))
+
+
 # --- HTTP RETRY HELPER (429 / TRANSIENT BACKOFF FOR ALL SITES) ---
 def request_with_retry(client, method, url, label="", max_retries=3, **kwargs):
     """Sends an HTTP request with automatic retry + backoff on 429 / 502 / 503 / 504."""
@@ -233,7 +268,6 @@ def is_within_max_age(posted_str, max_days=MAX_POSTING_AGE_DAYS, now_dt=None):
     now = now_dt or datetime.now(timezone.utc)
     low = raw.lower()
 
-    # 1. Relative phrases (e.g., Workday: "Posted Today", "Posted 14 Days Ago", "Posted 30+ Days Ago")
     if "today" in low or "yesterday" in low or "just posted" in low:
         return True
 
@@ -241,7 +275,6 @@ def is_within_max_age(posted_str, max_days=MAX_POSTING_AGE_DAYS, now_dt=None):
     if m_days:
         days = int(m_days.group(1))
         has_plus = bool(m_days.group(2))
-        # "30+ Days Ago" is ambiguous (could be 31–59 days), so only exclude if base > max_days or >= max_days with "+"
         if has_plus:
             return days < max_days
         return days <= max_days
@@ -261,11 +294,8 @@ def is_within_max_age(posted_str, max_days=MAX_POSTING_AGE_DAYS, now_dt=None):
     if re.search(r"\d+\s*\+?\s*year", low):
         return False
 
-    # 2. ISO / standard calendar dates (e.g., "2026-12-12", "2026-10-01T14:30:00Z", "12/01/2026", "Oct 15, 2026")
-    # Clean common prefixes like "Posted on " or "Posted "
     cleaned = re.sub(r"^(posted\s*(on)?\s*:?\s*)", "", raw, flags=re.I).strip()
 
-    # Try ISO format first (handles YYYY-MM-DD and YYYY-MM-DDTHH:MM:SS...)
     iso_match = re.search(r"(\d{4}-\d{2}-\d{2})", cleaned)
     if iso_match:
         try:
@@ -281,7 +311,6 @@ def is_within_max_age(posted_str, max_days=MAX_POSTING_AGE_DAYS, now_dt=None):
         except ValueError:
             continue
 
-    # Unknown format -> keep the job
     return True
 
 
@@ -345,7 +374,7 @@ def fetch_workday(company, base_url, tenant, site, default_location="", pull_all
                 offset += page_size
                 if len(postings) < page_size or (total and offset >= total):
                     break
-                time.sleep(2.0 if pull_all else 0.8)  # Polite pacing to avoid 429
+                time.sleep(2.0 if pull_all else 0.8)
             except Exception as e:
                 print(f"[WARN] {company} ({term or 'ALL'}, offset={offset}): {e}")
                 break
@@ -842,96 +871,8 @@ def score_new_jobs(new_jobs):
     return new_jobs
 
 
-# --- EXCEL EXPORT ---
-def write_excel_report(rows, updated_at):
-    wb = openpyxl.Workbook()
-    ws = wb.active
-    ws.title = "Texas & Remote Jobs"
-
-    header_fill = PatternFill(start_color="1E293B", end_color="1E293B", fill_type="solid")
-    header_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
-    zebra_fill = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
-    new_fill = PatternFill(start_color="DCFCE7", end_color="DCFCE7", fill_type="solid")
-    new_font = Font(name="Calibri", size=10, bold=True, color="166534")
-    open_font = Font(name="Calibri", size=10, color="475569")
-    link_font = Font(name="Calibri", size=10, color="2563EB", underline="single")
-    body_font = Font(name="Calibri", size=10, color="0F172A")
-    title_font = Font(name="Calibri", size=14, bold=True, color="0F172A")
-    meta_font = Font(name="Calibri", size=10, italic=True, color="475569")
-    thin_border = Border(bottom=Side(style="thin", color="E2E8F0"))
-
-    ws["A1"] = "Texas & Remote Job Tracker"
-    ws["A1"].font = title_font
-    ws["A2"] = f"Last Updated: {updated_at} | Total Jobs: {len(rows)} (Last {MAX_POSTING_AGE_DAYS} Days when date known)"
-    ws["A2"].font = meta_font
-
-    headers = [
-        "Status", "Score", "Leadership", "Company", "Job Title",
-        "Location", "AI Notes", "Posted", "First Seen", "Apply Link",
-    ]
-    header_row = 4
-    for col_idx, h in enumerate(headers, start=1):
-        cell = ws.cell(row=header_row, column=col_idx, value=h)
-        cell.fill = header_fill
-        cell.font = header_font
-        cell.alignment = Alignment(horizontal="center" if col_idx <= 3 else "left", vertical="center")
-    ws.row_dimensions[header_row].height = 24
-
-    for idx, r in enumerate(rows, start=header_row + 1):
-        is_lead = "Yes" if is_leadership_role(r["title"]) else ""
-        score_val = r["ai_score"] if isinstance(r.get("ai_score"), int) else ""
-        values = [
-            r["status"],
-            score_val,
-            is_lead,
-            r["company"],
-            r["title"],
-            r["location"],
-            r.get("ai_reason", ""),
-            r.get("posted", "") or "—",
-            r["first_seen"],
-            r["url"],
-        ]
-        for col_idx, val in enumerate(values, start=1):
-            cell = ws.cell(row=idx, column=col_idx, value=val)
-            cell.border = thin_border
-            if idx % 2 == 1:
-                cell.fill = zebra_fill
-
-            if col_idx == 1:
-                cell.alignment = Alignment(horizontal="center", vertical="center")
-                if val == "NEW":
-                    cell.fill = new_fill
-                    cell.font = new_font
-                else:
-                    cell.font = open_font
-            elif col_idx in (2, 3):
-                cell.alignment = Alignment(horizontal="center", vertical="center")
-                cell.font = Font(name="Calibri", size=10, bold=bool(val), color="7C3AED" if col_idx == 3 else "0F172A")
-            elif col_idx == 5:
-                cell.hyperlink = r["url"]
-                cell.font = link_font
-                cell.alignment = Alignment(vertical="center", wrap_text=True)
-            elif col_idx == 10:
-                cell.hyperlink = r["url"]
-                cell.font = link_font
-                cell.alignment = Alignment(vertical="center")
-            else:
-                cell.font = body_font
-                cell.alignment = Alignment(vertical="center", wrap_text=(col_idx in (6, 7)))
-
-    col_widths = [11, 9, 13, 18, 42, 28, 46, 16, 20, 36]
-    for col_idx, width in enumerate(col_widths, start=1):
-        ws.column_dimensions[get_column_letter(col_idx)].width = width
-
-    ws.freeze_panes = "A5"
-    ws.auto_filter.ref = f"A{header_row}:J{max(header_row, header_row + len(rows))}"
-
-    wb.save(REPORT_XLSX_FILE)
-
-
-# --- INTERACTIVE AUTO-REFRESHING HTML REPORT ---
-def write_html_report(rows, updated_at_iso, updated_at_display):
+# --- ENCRYPTED_HTML_SECTION ---
+def write_encrypted_html_report(rows, updated_at_iso, updated_at_display, password):
     export_rows = []
     for r in rows:
         export_rows.append({
@@ -954,18 +895,20 @@ def write_html_report(rows, updated_at_iso, updated_at_display):
         "jobs": export_rows,
     }
 
-    with open(DATA_JSON_FILE, "w", encoding="utf-8") as f:
-        json.dump(payload, f, indent=2)
+    envelope = encrypt_payload(payload, password)
 
-    embedded_json = json.dumps(payload).replace("</", "<\\/")
+    with open(ENCRYPTED_DATA_FILE, "w", encoding="utf-8") as f:
+        json.dump(envelope, f, indent=2)
+
+    embedded_envelope = json.dumps(envelope).replace("</", "<\\/")
 
     doc = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta http-equiv="refresh" content="3600">
   <title>Texas &amp; Remote Job Tracker</title>
+  <script src="https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js"></script>
   <style>
     :root {{
       --bg: #f8fafc;
@@ -977,12 +920,42 @@ def write_html_report(rows, updated_at_iso, updated_at_display):
       --accent: #2563eb;
       --green: #16a34a;
       --purple: #7c3aed;
+      --danger: #dc2626;
     }}
     * {{ box-sizing: border-box; }}
     body {{
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
       margin: 0; padding: 20px; background: var(--bg); color: var(--text);
     }}
+    .hidden {{ display: none !important; }}
+
+    /* Lock Screen */
+    .lock-wrap {{
+      min-height: 85vh; display: flex; align-items: center; justify-content: center;
+    }}
+    .lock-card {{
+      width: 100%; max-width: 400px; background: var(--card); padding: 28px;
+      border-radius: 12px; box-shadow: 0 8px 24px rgba(15, 23, 42, 0.1);
+      border: 1px solid var(--border);
+    }}
+    .lock-card h1 {{ margin: 0 0 8px 0; font-size: 22px; }}
+    .lock-card p {{ margin: 0 0 18px 0; font-size: 14px; color: var(--muted); line-height: 1.5; }}
+    .lock-card label {{ display: block; font-size: 13px; font-weight: 600; margin-bottom: 6px; }}
+    .lock-card input[type="password"] {{
+      width: 100%; padding: 10px 12px; border: 1px solid #cbd5e1; border-radius: 6px;
+      font-size: 15px; margin-bottom: 14px;
+    }}
+    .lock-card button {{
+      width: 100%; padding: 11px; border: none; border-radius: 6px;
+      background: var(--header); color: #fff; font-size: 15px; font-weight: 600; cursor: pointer;
+    }}
+    .lock-card button:hover {{ background: #334155; }}
+    .lock-card button:disabled {{ opacity: 0.65; cursor: wait; }}
+    .lock-error {{
+      color: var(--danger); font-size: 13px; margin-top: 10px; min-height: 18px;
+    }}
+
+    /* Dashboard */
     .container {{ max-width: 1440px; margin: 0 auto; }}
     .top-bar {{
       display: flex; flex-wrap: wrap; justify-content: space-between;
@@ -1001,6 +974,8 @@ def write_html_report(rows, updated_at_iso, updated_at_display):
     .btn-excel:hover {{ background: #166534; }}
     .btn-secondary {{ background: #fff; color: var(--text); border-color: #cbd5e1; }}
     .btn-secondary:hover {{ background: #f1f5f9; }}
+    .btn-lock {{ background: #fef2f2; color: #991b1b; border-color: #fecaca; }}
+    .btn-lock:hover {{ background: #fee2e2; }}
     .controls {{
       display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 14px;
       background: var(--card); padding: 12px; border-radius: 8px;
@@ -1045,7 +1020,20 @@ def write_html_report(rows, updated_at_iso, updated_at_display):
   </style>
 </head>
 <body>
-  <div class="container">
+  <!-- Password Lock Screen -->
+  <div id="lockScreen" class="lock-wrap">
+    <form id="unlockForm" class="lock-card">
+      <h1>&#128274; Texas &amp; Remote Job Tracker</h1>
+      <p>This dashboard is encrypted. Enter your access password to decrypt the latest job postings and enable Excel export.</p>
+      <label for="passwordInput">Access Password</label>
+      <input type="password" id="passwordInput" autocomplete="current-password" placeholder="Enter password" required>
+      <button type="submit" id="unlockBtn">Unlock Dashboard</button>
+      <div id="lockError" class="lock-error"></div>
+    </form>
+  </div>
+
+  <!-- Main Dashboard (Hidden until decrypted) -->
+  <div id="dashboard" class="container hidden">
     <div class="top-bar">
       <div>
         <h1>Texas &amp; Remote Job Tracker</h1>
@@ -1055,9 +1043,10 @@ def write_html_report(rows, updated_at_iso, updated_at_display):
         </div>
       </div>
       <div class="actions">
-        <a class="btn btn-excel" href="{REPORT_XLSX_FILE}" download="{REPORT_XLSX_FILE}">&#128229; Export to Excel (.xlsx)</a>
+        <button class="btn btn-excel" id="exportXlsxBtn" type="button">&#128229; Export to Excel (.xlsx)</button>
         <button class="btn btn-secondary" id="exportCsvBtn" type="button">Export Filtered View (.csv)</button>
         <button class="btn btn-secondary" id="refreshBtn" type="button">&#8635; Refresh Now</button>
+        <button class="btn btn-lock" id="lockBtn" type="button">&#128274; Lock</button>
       </div>
     </div>
 
@@ -1094,9 +1083,45 @@ def write_html_report(rows, updated_at_iso, updated_at_display):
   </div>
 
   <script>
-    const INITIAL_DATA = {embedded_json};
-    let allJobs = INITIAL_DATA.jobs || [];
+    const EMBEDDED_ENVELOPE = {embedded_envelope};
+    const SESSION_KEY = "tx_tracker_pw";
+    let activePassword = null;
+    let allJobs = [];
+    let lastDataDisplay = "";
+    let refreshTimer = null;
     let currentSort = {{ key: "ai_score", dir: "desc" }};
+
+    function b64ToBytes(b64) {{
+      const bin = atob(b64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      return bytes;
+    }}
+
+    async function decryptEnvelope(envelope, password) {{
+      const enc = new TextEncoder();
+      const baseKey = await crypto.subtle.importKey(
+        "raw", enc.encode(password), "PBKDF2", false, ["deriveKey"]
+      );
+      const aesKey = await crypto.subtle.deriveKey(
+        {{
+          name: "PBKDF2",
+          salt: b64ToBytes(envelope.salt),
+          iterations: envelope.iter,
+          hash: "SHA-256"
+        }},
+        baseKey,
+        {{ name: "AES-GCM", length: 256 }},
+        false,
+        ["decrypt"]
+      );
+      const plainBuf = await crypto.subtle.decrypt(
+        {{ name: "AES-GCM", iv: b64ToBytes(envelope.iv) }},
+        aesKey,
+        b64ToBytes(envelope.ct)
+      );
+      return JSON.parse(new TextDecoder().decode(plainBuf));
+    }}
 
     function escapeHtml(str) {{
       return String(str ?? "")
@@ -1206,26 +1231,115 @@ def write_html_report(rows, updated_at_iso, updated_at_display):
       }});
     }}
 
+    function applyDecryptedData(data) {{
+      allJobs = data.jobs || [];
+      lastDataDisplay = formatLocalTime(data.updated_at_iso) || data.updated_at_display || "";
+      document.getElementById("dataUpdated").textContent = lastDataDisplay;
+      document.getElementById("pageRefreshed").textContent = formatLocalTime(new Date());
+      document.getElementById("refreshStatus").textContent = "(auto-refreshes every 15 min)";
+      populateCompanies();
+      updateSortHeaders();
+      renderTable();
+    }}
+
+    async function fetchAndDecryptLatest(password) {{
+      let envelope = EMBEDDED_ENVELOPE;
+      try {{
+        const resp = await fetch("{ENCRYPTED_DATA_FILE}?t=" + Date.now(), {{ cache: "no-store" }});
+        if (resp.ok) envelope = await resp.json();
+      }} catch (e) {{
+        // Fallback to embedded encrypted envelope when opened locally
+      }}
+      return await decryptEnvelope(envelope, password);
+    }}
+
+    async function unlockWithPassword(password) {{
+      const data = await fetchAndDecryptLatest(password);
+      activePassword = password;
+      try {{ sessionStorage.setItem(SESSION_KEY, password); }} catch (e) {{}}
+      document.getElementById("lockScreen").classList.add("hidden");
+      document.getElementById("dashboard").classList.remove("hidden");
+      applyDecryptedData(data);
+      if (refreshTimer) clearInterval(refreshTimer);
+      refreshTimer = setInterval(() => refreshData(false), 15 * 60 * 1000);
+    }}
+
     async function refreshData(isManual = false) {{
+      if (!activePassword) return;
       const statusEl = document.getElementById("refreshStatus");
       if (isManual) statusEl.textContent = "(refreshing...)";
       try {{
-        const resp = await fetch("{DATA_JSON_FILE}?t=" + Date.now(), {{ cache: "no-store" }});
-        if (resp.ok) {{
-          const data = await resp.json();
-          allJobs = data.jobs || [];
-          document.getElementById("dataUpdated").textContent = formatLocalTime(data.updated_at_iso) || data.updated_at_display;
-          populateCompanies();
-          renderTable();
-        }}
+        const data = await fetchAndDecryptLatest(activePassword);
+        applyDecryptedData(data);
       }} catch (e) {{
-        // Fallback to embedded data when opened locally via file://
+        statusEl.textContent = "(refresh failed; re-enter password if updated)";
       }}
-      document.getElementById("pageRefreshed").textContent = formatLocalTime(new Date());
-      statusEl.textContent = "(auto-refreshes every 15 min)";
+    }}
+
+    function lockDashboard() {{
+      activePassword = null;
+      allJobs = [];
+      if (refreshTimer) clearInterval(refreshTimer);
+      try {{ sessionStorage.removeItem(SESSION_KEY); }} catch (e) {{}}
+      document.getElementById("tableBody").innerHTML = "";
+      document.getElementById("passwordInput").value = "";
+      document.getElementById("lockError").textContent = "";
+      document.getElementById("dashboard").classList.add("hidden");
+      document.getElementById("lockScreen").classList.remove("hidden");
+      document.getElementById("passwordInput").focus();
+    }}
+
+    function exportToExcel() {{
+      if (!activePassword || !allJobs.length) return;
+      if (typeof XLSX === "undefined") {{
+        alert("Excel library is still loading. Please try again in a moment, or use Export Filtered View (.csv).");
+        return;
+      }}
+      const list = getFilteredSortedJobs();
+      const rows = [
+        ["Texas & Remote Job Tracker"],
+        ["Last Updated: " + lastDataDisplay + " | Exported Jobs: " + list.length],
+        [],
+        ["Status", "Score", "Leadership", "Company", "Job Title", "Location", "AI Notes", "Posted", "First Seen", "Apply Link"]
+      ];
+
+      list.forEach(j => {{
+        rows.push([
+          j.status,
+          j.ai_score || "",
+          j.leadership ? "Yes" : "",
+          j.company,
+          j.title,
+          j.location,
+          j.ai_reason,
+          j.posted,
+          j.first_seen,
+          j.url
+        ]);
+      }});
+
+      const ws = XLSX.utils.aoa_to_sheet(rows);
+      for (let i = 0; i < list.length; i++) {{
+        const rIdx = i + 5;
+        const url = list[i].url;
+        if (url) {{
+          if (ws["E" + rIdx]) ws["E" + rIdx].l = {{ Target: url, Tooltip: "Open job posting" }};
+          if (ws["J" + rIdx]) ws["J" + rIdx].l = {{ Target: url, Tooltip: "Open job posting" }};
+        }}
+      }}
+      ws["!cols"] = [
+        {{ wch: 11 }}, {{ wch: 8 }}, {{ wch: 12 }}, {{ wch: 18 }}, {{ wch: 42 }},
+        {{ wch: 28 }}, {{ wch: 46 }}, {{ wch: 16 }}, {{ wch: 20 }}, {{ wch: 36 }}
+      ];
+      ws["!autofilter"] = {{ ref: "A4:J" + (list.length + 4) }};
+
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, ws, "Texas & Remote Jobs");
+      XLSX.writeFile(wb, "texas_jobs_report.xlsx");
     }}
 
     function exportFilteredCsv() {{
+      if (!activePassword) return;
       const list = getFilteredSortedJobs();
       const headers = ["Status", "Score", "Leadership", "Company", "Title", "Location", "AI Notes", "Posted", "First Seen", "URL"];
       const csvRows = [headers.join(",")];
@@ -1242,6 +1356,24 @@ def write_html_report(rows, updated_at_iso, updated_at_display):
       link.download = "texas_jobs_filtered.csv";
       link.click();
     }}
+
+    document.getElementById("unlockForm").addEventListener("submit", async (e) => {{
+      e.preventDefault();
+      const pw = document.getElementById("passwordInput").value;
+      const btn = document.getElementById("unlockBtn");
+      const err = document.getElementById("lockError");
+      err.textContent = "";
+      btn.disabled = true;
+      btn.textContent = "Decrypting...";
+      try {{
+        await unlockWithPassword(pw);
+      }} catch (ex) {{
+        err.textContent = "Incorrect password. Please try again.";
+      }} finally {{
+        btn.disabled = false;
+        btn.textContent = "Unlock Dashboard";
+      }}
+    }});
 
     document.querySelectorAll("th[data-key]").forEach(th => {{
       th.addEventListener("click", () => {{
@@ -1261,15 +1393,18 @@ def write_html_report(rows, updated_at_iso, updated_at_display):
     document.getElementById("companyFilter").addEventListener("change", renderTable);
     document.getElementById("quickFilter").addEventListener("change", renderTable);
     document.getElementById("refreshBtn").addEventListener("click", () => refreshData(true));
+    document.getElementById("exportXlsxBtn").addEventListener("click", exportToExcel);
     document.getElementById("exportCsvBtn").addEventListener("click", exportFilteredCsv);
+    document.getElementById("lockBtn").addEventListener("click", lockDashboard);
 
-    document.getElementById("dataUpdated").textContent = formatLocalTime(INITIAL_DATA.updated_at_iso) || INITIAL_DATA.updated_at_display;
-    document.getElementById("pageRefreshed").textContent = formatLocalTime(new Date());
-    populateCompanies();
-    updateSortHeaders();
-    renderTable();
-    refreshData(false);
-    setInterval(() => refreshData(false), 15 * 60 * 1000);
+    (async () => {{
+      try {{
+        const saved = sessionStorage.getItem(SESSION_KEY);
+        if (saved) await unlockWithPassword(saved);
+      }} catch (e) {{
+        try {{ sessionStorage.removeItem(SESSION_KEY); }} catch (_) {{}}
+      }}
+    }})();
   </script>
 </body>
 </html>"""
@@ -1334,10 +1469,24 @@ def send_email_alert(alert_jobs):
 
 # --- MAIN PIPELINE ---
 def run_tracker():
-    seen = {}
+    dashboard_password = os.getenv("DASHBOARD_PASSWORD", "").strip()
+    if not dashboard_password:
+        raise RuntimeError(
+            "DASHBOARD_PASSWORD secret is not set! Add DASHBOARD_PASSWORD in "
+            "Settings -> Secrets and variables -> Actions so job data is never published unencrypted."
+        )
+
+    # Load and migrate seen_jobs.json so only opaque SHA-256 hashes are stored (zero job titles leaked)
+    raw_seen = {}
     if os.path.exists(STATE_FILE):
         with open(STATE_FILE, "r", encoding="utf-8") as f:
-            seen = json.load(f)
+            raw_seen = json.load(f)
+
+    seen = {}
+    for k, v in raw_seen.items():
+        first_seen_val = v.get("first_seen", "") if isinstance(v, dict) else str(v)
+        hashed_k = k if re.fullmatch(r"[0-9a-f]{64}", k) else hash_job_key(k)
+        seen[hashed_k] = first_seen_val
 
     raw_jobs = []
     dallas_count = 0
@@ -1391,7 +1540,6 @@ def run_tracker():
     now_iso = now_dt.isoformat()
     now_display = now_dt.strftime("%Y-%m-%d %H:%M UTC")
 
-    # Deduplicate, exclude tech roles, keep ONLY Texas/US Remote, and enforce 60-day recency when date is known
     fetched = {}
     skipped_old = 0
     for job in raw_jobs:
@@ -1410,15 +1558,16 @@ def run_tracker():
 
     rows = []
     for key, job in fetched.items():
-        if key not in seen:
+        h_key = hash_job_key(key)
+        if h_key not in seen:
             status = "NEW"
-            seen[key] = {"first_seen": now_display, "title": job["title"]}
+            seen[h_key] = now_display
         else:
             status = "OPEN"
 
         rows.append({
             "status": status,
-            "first_seen": seen[key]["first_seen"],
+            "first_seen": seen[h_key],
             "company": job["company"],
             "title": job["title"],
             "location": job["location"],
@@ -1446,17 +1595,7 @@ def run_tracker():
     with open(STATE_FILE, "w", encoding="utf-8") as f:
         json.dump(seen, f, indent=2)
 
-    fieldnames = [
-        "status", "ai_score", "ai_reason", "first_seen",
-        "company", "title", "location", "posted", "url",
-    ]
-    with open(REPORT_CSV_FILE, "w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
-        writer.writeheader()
-        writer.writerows(rows)
-
-    write_excel_report(rows, now_display)
-    write_html_report(rows, now_iso, now_display)
+    write_encrypted_html_report(rows, now_iso, now_display, dashboard_password)
 
     alert_jobs = [
         j for j in new_jobs
@@ -1468,7 +1607,10 @@ def run_tracker():
         send_slack_alert(alert_jobs)
         send_email_alert(alert_jobs)
 
-    print(f"Done: {len(rows)} Texas/Remote non-tech jobs tracked ({len(new_jobs)} NEW, {len(alert_jobs)} alerted).")
+    print(
+        f"Done: {len(rows)} Texas/Remote non-tech jobs encrypted and published "
+        f"({len(new_jobs)} NEW, {len(alert_jobs)} alerted)."
+    )
 
 
 if __name__ == "__main__":

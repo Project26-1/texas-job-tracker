@@ -3,4 +3,4 @@ beautifulsoup4
 playwright
 google-genai
 pydantic
-openpyxl
+cryptography

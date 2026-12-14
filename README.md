@@ -1,10 +1,13 @@
-# Texas & Remote Job Tracker (v4)
+# Texas & Remote Job Tracker (v5 — Password-Protected)
 
-## What's New in v4
-- **Universal 429 Rate-Limit Protection (All Sites):** Added `request_with_retry()` with automatic `Retry-After` handling, exponential backoff on HTTP 429/502/503/504, and polite pacing between paginated requests across Workday (Arch, The Hartford, Cigna, Sun Life, City of Dallas), Oracle HCM (Chubb, Chase), iCIMS (Crum & Forster, Berkley), MetLife, MassMutual, and State Farm.
-- **60-Day Posting Date Filter:** Added `is_within_max_age()` (`MAX_POSTING_AGE_DAYS = 60`) to exclude postings older than 60 days whenever a posting date is known (supports ISO dates, `MM/DD/YYYY`, month names, and Workday relative labels like `Posted 14 Days Ago`), while keeping postings with unlisted dates.
+## What's New in v5
+- **AES-256-GCM Encryption:** All job data is encrypted with PBKDF2-HMAC-SHA256 (250,000 iterations) + AES-256-GCM using your `DASHBOARD_PASSWORD` GitHub Secret. No plaintext job titles, links, `.csv`, or `.xlsx` files are stored in the repository.
+- **Password Lock Screen:** Opening `index.html` displays a password prompt. Job postings are decrypted in the browser via the Web Crypto API only after the correct password is entered.
+- **On-Demand Excel Export After Unlocking:** Clicking **Export to Excel (.xlsx)** builds the formatted spreadsheet with clickable job links directly inside the browser from the decrypted data.
+- **Hashed State File:** `seen_jobs.json` stores only SHA-256 hashes so job titles are never exposed in the public repo.
 
-## How to Update Your GitHub Repo
-1. Unzip `texas-job-tracker-v4.zip`.
-2. In your GitHub repo, click **Add file -> Upload files**, drag `job_tracker.py` in to overwrite the old version, and click **Commit changes**.
-3. Go to **Actions -> Daily Texas & Remote Job Tracker -> Run workflow**.
+## How to Upgrade Your Repo to v5
+1. Go to **Settings -> Secrets and variables -> Actions -> New repository secret**, create **`DASHBOARD_PASSWORD`**, and set a strong password to share with your intended recipients.
+2. Unzip `texas-job-tracker-v5.zip` and upload `job_tracker.py` and `requirements.txt` via **Add file -> Upload files** (overwriting the old files).
+3. Update `.github/workflows/track.jobs.yml` (or `track_jobs.yml`) in GitHub with the new workflow file so `DASHBOARD_PASSWORD` is passed in and old plaintext `.csv`/`.xlsx`/`jobs_data.json` files are removed.
+4. Go to **Actions -> Daily Texas & Remote Job Tracker -> Run workflow**.
