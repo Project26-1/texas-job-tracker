@@ -25,6 +25,7 @@ jobs:
 
       - name: Run job tracker
         env:
+          DASHBOARD_PASSWORD: ${{ secrets.DASHBOARD_PASSWORD }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
           EMAIL_SENDER: ${{ secrets.EMAIL_SENDER }}
@@ -32,10 +33,11 @@ jobs:
           EMAIL_RECIPIENT: ${{ secrets.EMAIL_RECIPIENT }}
         run: python job_tracker.py
 
-      - name: Commit updated state and reports
+      - name: Commit encrypted reports and remove legacy plaintext files
         run: |
           git config user.name "job-tracker-bot"
           git config user.email "bot@users.noreply.github.com"
-          git add seen_jobs.json jobs_data.json texas_jobs_report.csv texas_jobs_report.xlsx index.html
-          git diff --staged --quiet || git commit -m "Update Texas & Remote job postings $(date +%Y-%m-%d)"
+          git rm --ignore-unmatch jobs_data.json texas_jobs_report.csv texas_jobs_report.xlsx
+          git add seen_jobs.json jobs_data.enc.json index.html
+          git diff --staged --quiet || git commit -m "Update encrypted Texas & Remote job postings $(date +%Y-%m-%d)"
           git push
