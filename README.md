@@ -1,7 +1,6 @@
-# Texas & Remote Job Tracker (v6)
+# Texas & Remote Job Tracker (v7)
 
-## What's Fixed in v6
-- **The Hanover:** Fixed the Dayforce portal URL from `/hanover/CANDIDATEPORTAL` to the live `/en-US/thg/ALLCAREERS` portal.
-- **Crum & Forster + Berkley (iCIMS):** Added a full Playwright browser fallback (`fetch_icims_playwright`) that reads inside iCIMS's `icims_content_iframe` whenever HTTP requests hit `405`/`403` WAF blocks.
-- **MetLife:** Switched to MetLife's official US filter (`12310=[116627]`) with `jobRecordsPerPage=25` pagination, date parsing (`DD-Mon-YYYY`), and a Playwright fallback.
-- **City of Dallas:** Upgraded the Playwright browser context with a realistic desktop Chrome User-Agent, viewport, and `/CODCareers` entry URL.
+## What's Fixed in v7
+- **City of Dallas Posted Date Fix:** Fixed the Playwright parser so it no longer captures the Workday label `"posted on"` and instead extracts the actual timeframe (e.g., `Posted Today`, `Posted Yesterday`, `Posted 27 Days Ago`).
+- **300-Job Display Cap (`MAX_TOTAL_JOBS = 300`):** Displays up to 300 qualifying Texas/Remote jobs (sorted by NEW, highest AI score, and leadership level).
+- **Missing-Site Summary Log:** Prints a single `[INFO] Employers with 0 qualifying Texas/Remote jobs this run:` line in GitHub Actions so you can immediately see which of the 14 sites need attention.

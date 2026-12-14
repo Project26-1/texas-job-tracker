@@ -23,6 +23,7 @@ KEYWORDS = ["claims", "operations", "director", "vice president", "avp", "manage
 MAX_RESULTS_PER_QUERY = 100   # Paginate up to 100 results per keyword per site
 MAX_DALLAS_RESULTS = 300      # Pull all open City of Dallas roles (up to 300)
 MAX_POSTING_AGE_DAYS = 60     # Exclude postings older than 60 days when posting date is known
+MAX_TOTAL_JOBS = 300          # Display up to 300 qualifying jobs total
 
 STATE_FILE = "seen_jobs.json"
 ENCRYPTED_DATA_FILE = "jobs_data.enc.json"
@@ -417,7 +418,11 @@ def fetch_city_of_dallas_playwright(page):
                 posted = ""
                 try:
                     card_text = link.locator("xpath=ancestor::li[1]").inner_text()
-                    m_post = re.search(r"(Posted\s+[^\n]+)", card_text, re.I)
+                    m_post = re.search(
+                        r"(Posted\s+(?:Today|Yesterday|\d+\+?\s+(?:Day|Week|Month|Year)s?\s+Ago))",
+                        card_text,
+                        re.I,
+                    )
                     if m_post:
                         posted = m_post.group(1).strip()
                 except Exception:
@@ -1735,6 +1740,20 @@ def run_tracker():
             x["title"],
         )
     )
+
+    if len(rows) > MAX_TOTAL_JOBS:
+        print(f"[INFO] Capping displayed results from {len(rows)} to top {MAX_TOTAL_JOBS} qualifying jobs.")
+        rows = rows[:MAX_TOTAL_JOBS]
+
+    all_expected_companies = (
+        [c[0] for c in WORKDAY_SITES]
+        + [c[0] for c in ORACLE_HCM_SITES]
+        + [c[0] for c in ICIMS_SITES]
+        + ["MetLife", "MassMutual", "State Farm", "AXA XL", "The Hanover"]
+    )
+    missing_companies = [c for c in all_expected_companies if company_counts.get(c, 0) == 0]
+    if missing_companies:
+        print(f"[INFO] Employers with 0 qualifying Texas/Remote jobs this run: {missing_companies}")
 
     with open(STATE_FILE, "w", encoding="utf-8") as f:
         json.dump(seen, f, indent=2)
